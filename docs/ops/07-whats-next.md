@@ -28,7 +28,7 @@ These are real, but they are bounded. Only the first two block the first GitHub 
 | Item | Effort | Why it matters |
 |---|---|---|
 | Preflight and deploy the CAMPPS workload deploy-role stacks | M | Service repositories cannot deploy through GitHub Actions until `CamppsNonProdDeployRolesStack` and `CamppsProductionDeployRolesStack` exist in the workload accounts |
-| Preflight and deploy the SSO group assignments | M | Lets local development use `CAMPPSDeveloper`, production inspection use read-only, and production write access stay break-glass instead of legacy daily admin |
+| Preflight and deploy the SSO group assignments | M | Gives developers workload inspection and package downloads, with separate production read-only and break-glass access |
 | Verify root MFA + CloudTrail org trail across all 3 accounts | S | Console/API checks that increase confidence before real workloads carry pilot data |
 | Upgrade GitHub Actions to Node 24 before 2026-06-02 | S | Current annotations are non-blocking, but the forced cutover has a real deadline |
 | Decide backup, secret, and retention conventions for the first service | M | Best done with the first real workload shape in hand, not as abstract foundation work |
@@ -48,8 +48,8 @@ Start with the first CAMPPS service slice and deploy the simplest useful version
 - A GitHub Actions nonprod deploy that assumes an active service role such as `campps-platform-nonprod-gha-deploy-role`
 
 This forces you to:
-- Use the `CAMPPSDeveloper` target profile for local nonprod debugging
-- Exercise a service-owned CDK app outside this foundation repo
+- Use the `CAMPPSDeveloper` profile to inspect nonprod workloads and download dependencies for `uv lock` and `uv sync`
+- Deploy the service-owned CDK app through the service's GitHub Actions workflow
 - Prove the per-repo OIDC role and permissions boundary model
 - Generate real cost data
 - Discover what else you need for one actual service instead of guessing across all future repos

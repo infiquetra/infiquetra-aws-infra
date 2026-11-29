@@ -7,6 +7,7 @@ from aws_cdk import CfnCondition, CfnOutput, CfnParameter, Fn, Stack
 from aws_cdk import aws_sso as sso
 from constructs import Construct
 
+from .campps_deploy_roles_stack import CODEARTIFACT_DOMAIN, CODEARTIFACT_REPOSITORY
 from .campps_qa_mail_stack import (
     QA_MAIL_ACCOUNT_ID,
     QA_MAIL_BUCKET_NAME,
@@ -186,7 +187,7 @@ class SSOStack(Stack):
             self,
             "CamppsDeveloperPermissionSet",
             name="CAMPPSDeveloper",
-            description="Inspect CAMPPS workloads and query their logs",
+            description="Inspect CAMPPS workloads, query logs, and download packages",
             instance_arn=self.sso_instance_arn,
             session_duration="PT8H",  # 8 hours
             inline_policy=self.create_campps_developer_policy(),
@@ -449,6 +450,7 @@ class SSOStack(Stack):
         """Create inline policy for CAMPPS developers."""
 
         regions = ["us-east-1", "us-west-2"]
+        package_registry = f"arn:aws:codeartifact:us-east-1:{CAMPPS_NONPROD_ACCOUNT_ID}"
         return {
             "Version": "2012-10-17",
             "Statement": [
@@ -493,6 +495,35 @@ class SSOStack(Stack):
                         "StringEquals": {
                             "aws:RequestedRegion": regions,
                             "aws:ResourceAccount": "${aws:PrincipalAccount}",
+                        }
+                    },
+                },
+                {
+                    "Sid": "GetPackageDomainToken",
+                    "Effect": "Allow",
+                    "Action": ["codeartifact:GetAuthorizationToken"],
+                    "Resource": f"{package_registry}:domain/{CODEARTIFACT_DOMAIN}",
+                },
+                {
+                    "Sid": "ReadPackageIndex",
+                    "Effect": "Allow",
+                    "Action": [
+                        "codeartifact:GetRepositoryEndpoint",
+                        "codeartifact:ReadFromRepository",
+                    ],
+                    "Resource": (
+                        f"{package_registry}:repository/"
+                        f"{CODEARTIFACT_DOMAIN}/{CODEARTIFACT_REPOSITORY}"
+                    ),
+                },
+                {
+                    "Sid": "GetCodeArtifactBearerToken",
+                    "Effect": "Allow",
+                    "Action": ["sts:GetServiceBearerToken"],
+                    "Resource": "*",
+                    "Condition": {
+                        "StringEquals": {
+                            "sts:AWSServiceName": "codeartifact.amazonaws.com"
                         }
                     },
                 },

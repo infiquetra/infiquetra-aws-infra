@@ -36,10 +36,13 @@ def _developer_statements() -> list[dict]:
     return statements
 
 
-def test_developer_grants_only_the_documented_inspection_actions() -> None:
+def test_developer_grants_only_inspection_and_package_consumption() -> None:
     statements = _developer_statements()
     grants = [s for s in statements if s["Effect"] == "Allow"]
-    discovery, inspection = sorted(grants, key=lambda s: s["Sid"])
+    by_sid = {s["Sid"]: s for s in grants}
+    assert len(by_sid) == len(grants) == 5
+    discovery = by_sid["DiscoverWorkloadsAndReadMetrics"]
+    inspection = by_sid["InspectCamppsWorkloads"]
     region = {"aws:RequestedRegion": ["us-east-1", "us-west-2"]}
     assert discovery["Resource"] == "*"
     assert discovery["Condition"] == {"StringEquals": region}
@@ -73,6 +76,35 @@ def test_developer_grants_only_the_documented_inspection_actions() -> None:
         "logs:GetLogEvents",
         "logs:GetQueryResults",
         "logs:StartQuery",
+    }
+
+    registry = "arn:aws:codeartifact:us-east-1:477152411873"
+    for sid, actions, resource in (
+        (
+            "GetPackageDomainToken",
+            ["codeartifact:GetAuthorizationToken"],
+            f"{registry}:domain/infiquetra",
+        ),
+        (
+            "ReadPackageIndex",
+            ["codeartifact:GetRepositoryEndpoint", "codeartifact:ReadFromRepository"],
+            f"{registry}:repository/infiquetra/campps",
+        ),
+    ):
+        assert by_sid[sid] == {
+            "Sid": sid,
+            "Effect": "Allow",
+            "Action": actions,
+            "Resource": resource,
+        }
+    assert by_sid["GetCodeArtifactBearerToken"] == {
+        "Sid": "GetCodeArtifactBearerToken",
+        "Effect": "Allow",
+        "Action": ["sts:GetServiceBearerToken"],
+        "Resource": "*",
+        "Condition": {
+            "StringEquals": {"sts:AWSServiceName": "codeartifact.amazonaws.com"}
+        },
     }
 
 
