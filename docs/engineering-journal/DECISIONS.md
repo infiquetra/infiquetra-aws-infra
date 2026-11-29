@@ -44,6 +44,18 @@ on the matching `stack/<stack-name>/*` resource.
 **Revisit when** workload owners authorize CI to prepare or execute change sets
 in either account.
 
+## 2026-11-29 — Scope the CAMPPS developer session to workload inspection
+
+The same developer permission set serves nonproduction and staging. Grant it
+the actions needed to inspect stacks, functions and table metadata, read
+metrics, and query application logs. Keep deployments in the service release
+workflow and privileged Identity Access operations in a separate session.
+
+A project tag alone does not distinguish an operator task from a debugging
+task. An explicit action allowlist expresses that distinction. Revisit the
+allowlist when a documented developer workflow needs another action on a
+specific resource.
+
 ## 2026-11-25 — Provision a single `caliber-nonprod` account with a $50/mo budget alarm
 
 **Decision.** Under `Apps`, create `Caliber / NonProd` containing one workload

@@ -140,8 +140,8 @@ Each CAMPPS service repository should own its own workflow and service CDK app. 
 | Nonprod deploy | `campps-<service>-nonprod-gha-deploy-role` | `campps-nonprod` (`477152411873`) | Automatic deploy from merges to `main`, or manual dispatch using GitHub environment `nonprod` |
 | Staging deploy | `campps-<service>-staging-gha-deploy-role` after staging account ID is available | `campps-staging` (pending deployment) | Manual dispatch or scheduled release using GitHub environment `staging` |
 | Production deploy | `campps-<service>-production-gha-deploy-role` | `campps-prod` (`431643435299`) | Manual deploy with approval using protected GitHub environment `production` and production release tags |
-| Local nonprod deploy | SSO `CAMPPSDeveloper` target profile | `campps-nonprod` | Developer debugging and fast iteration |
-| Local staging deploy | SSO `CAMPPSDeveloper` target profile after account creation | `campps-staging` | Release rehearsal and staging debugging |
+| Local nonprod inspection | SSO `CAMPPSDeveloper` target profile | `campps-nonprod` | Inspect services and query logs |
+| Local staging inspection | SSO `CAMPPSDeveloper` target profile after account creation | `campps-staging` | Inspect release rehearsals and query logs |
 | Local production deploy | SSO break-glass target profile | `campps-prod` | Emergency only, documented after use |
 
 The workload OIDC trust policy uses `repo:infiquetra/<service-repo>:environment:<nonprod|staging|production>`, so service workflows must set the matching GitHub environment before calling `aws-actions/configure-aws-credentials`. Do not point service repositories at `infiquetra-aws-infra-gha-role`; that role is intentionally scoped to this foundation repo.

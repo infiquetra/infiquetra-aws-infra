@@ -186,16 +186,15 @@ class SSOStack(Stack):
             self,
             "CamppsDeveloperPermissionSet",
             name="CAMPPSDeveloper",
-            description="Development access for CAMPPS application workloads",
+            description="Inspect CAMPPS workloads and query their logs",
             instance_arn=self.sso_instance_arn,
             session_duration="PT8H",  # 8 hours
-            managed_policies=["arn:aws:iam::aws:policy/PowerUserAccess"],
             inline_policy=self.create_campps_developer_policy(),
             tags=[
                 cdk.CfnTag(key="Role", value="Developer"),
                 cdk.CfnTag(key="BusinessUnit", value="Apps"),
                 cdk.CfnTag(key="Project", value="CAMPPS"),
-                cdk.CfnTag(key="AccessLevel", value="PowerUser"),
+                cdk.CfnTag(key="AccessLevel", value="ReadOnly"),
             ],
         )
 
@@ -449,41 +448,68 @@ class SSOStack(Stack):
     def create_campps_developer_policy(self) -> dict:
         """Create inline policy for CAMPPS developers."""
 
-        campps_policy = {
+        regions = ["us-east-1", "us-west-2"]
+        return {
             "Version": "2012-10-17",
             "Statement": [
                 {
-                    "Sid": "CamppsResourceAccess",
+                    "Sid": "DiscoverWorkloadsAndReadMetrics",
                     "Effect": "Allow",
                     "Action": [
-                        "s3:*",
-                        "dynamodb:*",
-                        "lambda:*",
-                        "apigateway:*",
-                        "cloudformation:*",
-                        "cloudwatch:*",
-                        "logs:*",
+                        "cloudformation:ListStacks",
+                        "cloudwatch:GetMetricData",
+                        "cloudwatch:GetMetricStatistics",
+                        "cloudwatch:ListMetrics",
+                        "dynamodb:ListTables",
+                        "logs:DescribeLogGroups",
                     ],
                     "Resource": "*",
+                    "Condition": {"StringEquals": {"aws:RequestedRegion": regions}},
+                },
+                {
+                    "Sid": "InspectCamppsWorkloads",
+                    "Effect": "Allow",
+                    "Action": [
+                        "cloudformation:DescribeStackEvents",
+                        "cloudformation:DescribeStacks",
+                        "cloudformation:ListStackResources",
+                        "dynamodb:DescribeTable",
+                        "lambda:GetFunctionConcurrency",
+                        "lambda:ListAliases",
+                        "logs:DescribeLogStreams",
+                        "logs:FilterLogEvents",
+                        "logs:GetLogEvents",
+                        "logs:GetQueryResults",
+                        "logs:StartQuery",
+                    ],
+                    "Resource": [
+                        "arn:aws:cloudformation:*:*:stack/campps-*/*",
+                        "arn:aws:dynamodb:*:*:table/campps-*",
+                        "arn:aws:lambda:*:*:function:campps-*",
+                        "arn:aws:logs:*:*:log-group:/aws/apigateway/campps-*",
+                        "arn:aws:logs:*:*:log-group:/aws/lambda/campps-*",
+                    ],
                     "Condition": {
-                        "StringLike": {
-                            "aws:RequestedRegion": ["us-east-1", "us-west-2"]
+                        "StringEquals": {
+                            "aws:RequestedRegion": regions,
+                            "aws:ResourceAccount": "${aws:PrincipalAccount}",
                         }
                     },
                 },
                 {
-                    "Sid": "CamppsTaggedResourceAccess",
-                    "Effect": "Allow",
-                    "Action": "*",
-                    "Resource": "*",
-                    "Condition": {
-                        "StringEquals": {"aws:ResourceTag/Project": "CAMPPS"}
-                    },
+                    "Sid": "ReserveIdentityFunctionInvocation",
+                    "Effect": "Deny",
+                    "Action": ["lambda:InvokeFunction", "lambda:InvokeFunctionUrl"],
+                    "Resource": "arn:aws:lambda:*:*:function:campps-identity-access-*",
+                },
+                {
+                    "Sid": "ReserveIdentityTableOperations",
+                    "Effect": "Deny",
+                    "NotAction": "dynamodb:DescribeTable",
+                    "Resource": "arn:aws:dynamodb:*:*:table/campps-identity-access-*",
                 },
             ],
         }
-
-        return campps_policy
 
     def create_campps_qa_policy(self) -> dict:
         """Create inline policy for the team-hermod CAMPPS QA permission set.

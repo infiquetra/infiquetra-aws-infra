@@ -1,5 +1,7 @@
 """Unit tests for the Infiquetra Identity Center stack."""
 
+from fnmatch import fnmatchcase
+
 from aws_cdk import App, Environment
 from aws_cdk.assertions import Match, Template
 
@@ -23,16 +25,120 @@ def synth_template() -> Template:
     return Template.from_stack(sso_stack)
 
 
-def test_campps_developer_permission_set_uses_correct_name() -> None:
-    template = synth_template()
+def _developer_statements() -> list[dict]:
+    resource = synth_template().to_json()["Resources"]["CamppsDeveloperPermissionSet"]
+    properties = resource["Properties"]
+    assert properties["Name"] == "CAMPPSDeveloper"
+    assert "ManagedPolicies" not in properties
+    assert "CustomerManagedPolicyReferences" not in properties
+    statements = properties["InlinePolicy"]["Statement"]
+    assert isinstance(statements, list)
+    return statements
 
-    template.has_resource_properties(
-        "AWS::SSO::PermissionSet",
-        {
-            "Name": "CAMPPSDeveloper",
-            "ManagedPolicies": ["arn:aws:iam::aws:policy/PowerUserAccess"],
-        },
+
+def test_developer_grants_only_the_documented_inspection_actions() -> None:
+    statements = _developer_statements()
+    grants = [s for s in statements if s["Effect"] == "Allow"]
+    discovery, inspection = sorted(grants, key=lambda s: s["Sid"])
+    region = {"aws:RequestedRegion": ["us-east-1", "us-west-2"]}
+    assert discovery["Resource"] == "*"
+    assert discovery["Condition"] == {"StringEquals": region}
+    assert set(discovery["Action"]) == {
+        "cloudformation:ListStacks",
+        "cloudwatch:GetMetricData",
+        "cloudwatch:GetMetricStatistics",
+        "cloudwatch:ListMetrics",
+        "dynamodb:ListTables",
+        "logs:DescribeLogGroups",
+    }
+    assert inspection["Condition"] == {
+        "StringEquals": {**region, "aws:ResourceAccount": "${aws:PrincipalAccount}"}
+    }
+    assert set(inspection["Resource"]) == {
+        "arn:aws:cloudformation:*:*:stack/campps-*/*",
+        "arn:aws:dynamodb:*:*:table/campps-*",
+        "arn:aws:lambda:*:*:function:campps-*",
+        "arn:aws:logs:*:*:log-group:/aws/apigateway/campps-*",
+        "arn:aws:logs:*:*:log-group:/aws/lambda/campps-*",
+    }
+    assert set(inspection["Action"]) == {
+        "cloudformation:DescribeStackEvents",
+        "cloudformation:DescribeStacks",
+        "cloudformation:ListStackResources",
+        "dynamodb:DescribeTable",
+        "lambda:GetFunctionConcurrency",
+        "lambda:ListAliases",
+        "logs:DescribeLogStreams",
+        "logs:FilterLogEvents",
+        "logs:GetLogEvents",
+        "logs:GetQueryResults",
+        "logs:StartQuery",
+    }
+
+
+def test_identity_operations_have_unconditional_developer_denies() -> None:
+    statements = _developer_statements()
+    function = (
+        "arn:aws:lambda:us-east-1:000000000000:function:campps-identity-access-demo-ops"
     )
+    table = "arn:aws:dynamodb:us-east-1:000000000000:table/campps-identity-access-demo"
+    operations = [
+        (f"dynamodb:{action}", table)
+        for action in (
+            "BatchWriteItem",
+            "BulkPutItems",
+            "DeleteItem",
+            "PartiQLDelete",
+            "PartiQLInsert",
+            "PartiQLUpdate",
+            "PutItem",
+            "TransactWriteItems",
+            "UpdateItem",
+        )
+    ]
+    operations.extend(
+        (action, resource)
+        for action in ("lambda:InvokeFunction", "lambda:InvokeFunctionUrl")
+        for resource in (function, f"{function}:example", f"{function}:2")
+    )
+    for action, resource in operations:
+        effects = set()
+        for statement in statements:
+            patterns = statement["Resource"]
+            if isinstance(patterns, str):
+                patterns = [patterns]
+            if not any(fnmatchcase(resource, pattern) for pattern in patterns):
+                continue
+            if "NotAction" in statement:
+                matches = not fnmatchcase(
+                    action.lower(), statement["NotAction"].lower()
+                )
+            else:
+                matches = any(
+                    fnmatchcase(action.lower(), a.lower()) for a in statement["Action"]
+                )
+            if matches:
+                # Count even conditional allows. Only unconditional denies suffice.
+                if statement["Effect"] == "Deny":
+                    assert "Condition" not in statement
+                effects.add(statement["Effect"])
+        assert effects == {"Deny"}, (action, resource, effects)
+
+
+def test_admin_and_production_permissions_retain_managed_access() -> None:
+    resources = synth_template().find_resources("AWS::SSO::PermissionSet")
+    by_name = {r["Properties"]["Name"]: r["Properties"] for r in resources.values()}
+    for name, policy in (
+        ("CoreAdministrator", "AdministratorAccess"),
+        ("AppsAdministrator", "AdministratorAccess"),
+        ("CAMPPSProdBreakGlassAdmin", "AdministratorAccess"),
+        ("ReadOnlyAccess", "ReadOnlyAccess"),
+    ):
+        properties = by_name[name]
+        assert properties["ManagedPolicies"] == [f"arn:aws:iam::aws:policy/{policy}"]
+        assert "InlinePolicy" not in properties
+        assert "CustomerManagedPolicyReferences" not in properties
+        assert "PermissionsBoundary" not in properties
 
 
 def test_prod_breakglass_permission_set_exists() -> None:
