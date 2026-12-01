@@ -290,7 +290,7 @@ not merge, dispatch, or deploy.
 
 4. **Release is local exact-stack only.** After SSO renewal and permission
    proof, Release deploys the reviewed main candidate with the already-supported
-   local `campps-nonprod` executor and the exact nonprod app/stack command.
+   local nonprod administrator profile and the exact nonprod app/stack command.
    Never dispatch `Deploy Infrastructure` as a shortcut. Then read back the
    owning output and protected binding before live matrix work.
 
@@ -323,7 +323,7 @@ aws sts get-caller-identity --profile campps-prod-legacy-admin
 aws sts get-caller-identity --profile campps-nonprod-legacy-admin
 ```
 
-Those profiles reflect the live legacy assignments from the last audit. The CDK target is group based:
+Those profiles reflect the legacy assignments from the last audit. After the group assignments are deployed, use the following `campps-nonprod` developer profile for workload inspection and read-only CodeArtifact access for `uv lock` and `uv sync`. Use the service workflow for deployments.
 
 ```ini
 [profile campps-nonprod]

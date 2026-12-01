@@ -51,12 +51,14 @@ Two layers exist: **legacy** sets created when SSO was first turned on (2021), a
 | `MediaAdministrator` | `PT4H` | `AdministratorAccess` | Admin access for Media |
 | `AppsDeveloper` | `PT8H` | `PowerUserAccess` | Developer access for Apps |
 | `AppsAdministrator` | `PT4H` | `AdministratorAccess` | Admin access for Apps |
-| `CAMPPSDeveloper` | `PT8H` | `PowerUserAccess` + CAMPPS inline policy | Developer access for CAMPPS nonprod workloads |
+| `CAMPPSDeveloper` | `PT8H` | CAMPPS inline policy only | Inspect nonproduction workloads, query logs, and read packages from the CAMPPS CodeArtifact index |
 | `CAMPPSProductionBreakGlassAdministrator` | `PT4H` | `AdministratorAccess` | Emergency administrator access for CAMPPS production workloads |
 | `ConsultingDeveloper` | `PT8H` | `PowerUserAccess` | Developer access for Consulting |
 | `ConsultingAdministrator` | `PT4H` | `AdministratorAccess` | Admin access for Consulting |
 | `ReadOnlyAccess` | `PT4H` | `ReadOnlyAccess` | Generic read-only |
 | `CAMPPSQAReadOnly` | `PT4H` | `ViewOnlyAccess` + CAMPPS QA inline policy | team-hermod QA agents, CAMPPS nonprod only (logs/metrics/X-Ray read; denies IAM/SSO/STS role assumption and data-plane reads/writes) |
+
+For local `uv lock` and `uv sync`, the `campps-nonprod` developer profile can obtain a CodeArtifact token for the `infiquetra` domain and read the `infiquetra/campps` repository in `us-east-1`. Publishing packages uses a separate identity. Service workflows deploy workloads. Live nonprod end-to-end tests use the service workflow or a profile authorized for the test's operations.
 
 `★ Tier convention:`
 
@@ -92,6 +94,13 @@ Six SSO account assignments — all on `jefcox` directly (no group-based assignm
 | `CamppsDevelopersGroupId` | `CAMPPSDeveloper` | `477152411873` campps-nonprod | Day-to-day nonprod development and debugging |
 | `CamppsProdReadOnlyGroupId` | `ReadOnlyAccess` | `431643435299` campps-prod | Production inspection without write access |
 | `CamppsProdBreakGlassAdminsGroupId` | `CAMPPSProductionBreakGlassAdministrator` | `431643435299` campps-prod | Emergency production changes only |
+
+The developer group also has a conditional staging assignment to the same permission set.
+In either account, developers can discover stacks, tables and log groups, read metrics,
+inspect named CAMPPS resources, and query Lambda and API Gateway logs in the two
+supported regions (`us-east-1` and `us-west-2`). Use the service repository's
+deployment workflow to release changes. Privileged Identity Access operations
+require a separate operator or administrator session.
 
 The intended migration path is: create or verify the groups, deploy these parameters, test each profile, then remove the direct legacy `AdministratorAccess` assignments. Do not remove the legacy assignments first.
 

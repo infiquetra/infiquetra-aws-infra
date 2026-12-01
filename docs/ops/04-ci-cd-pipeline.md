@@ -140,9 +140,11 @@ Each CAMPPS service repository should own its own workflow and service CDK app. 
 | Nonprod deploy | `campps-<service>-nonprod-gha-deploy-role` | `campps-nonprod` (`477152411873`) | Automatic deploy from merges to `main`, or manual dispatch using GitHub environment `nonprod` |
 | Staging deploy | `campps-<service>-staging-gha-deploy-role` after staging account ID is available | `campps-staging` (pending deployment) | Manual dispatch or scheduled release using GitHub environment `staging` |
 | Production deploy | `campps-<service>-production-gha-deploy-role` | `campps-prod` (`431643435299`) | Manual deploy with approval using protected GitHub environment `production` and production release tags |
-| Local nonprod deploy | SSO `CAMPPSDeveloper` target profile | `campps-nonprod` | Developer debugging and fast iteration |
-| Local staging deploy | SSO `CAMPPSDeveloper` target profile after account creation | `campps-staging` | Release rehearsal and staging debugging |
+| Local nonprod development | SSO `CAMPPSDeveloper` target profile | `campps-nonprod` | Inspect services, query logs, and read the `infiquetra/campps` CodeArtifact index for `uv lock` and `uv sync` |
+| Local staging inspection | SSO `CAMPPSDeveloper` target profile after account creation | `campps-staging` | Inspect release rehearsals and query logs |
 | Local production deploy | SSO break-glass target profile | `campps-prod` | Emergency only, documented after use |
+
+Run live nonprod end-to-end tests through the service workflow or a quality assurance profile authorized for the required calls. Use the service deploy role for Cloud Development Kit (CDK) deployments. An approved local bootstrap deployment requires a nonprod administrator profile.
 
 The workload OIDC trust policy uses `repo:infiquetra/<service-repo>:environment:<nonprod|staging|production>`, so service workflows must set the matching GitHub environment before calling `aws-actions/configure-aws-credentials`. Do not point service repositories at `infiquetra-aws-infra-gha-role`; that role is intentionally scoped to this foundation repo.
 
@@ -180,7 +182,7 @@ Do not deploy these stacks casually. They create write-capable deploy identities
    ```bash
    aws cloudformation describe-stacks \
      --stack-name CDKToolkit \
-     --profile campps-nonprod --region us-east-1 \
+     --profile campps-nonprod-legacy-admin --region us-east-1 \
      --query 'Stacks[0].StackStatus'
 
    aws cloudformation describe-stacks \
@@ -204,7 +206,7 @@ Do not deploy these stacks casually. They create write-capable deploy identities
    ```bash
    uv run cdk -a "python app_campps_bootstrap.py" deploy \
      CamppsNonProdDeployRolesStack \
-     --profile campps-nonprod --region us-east-1
+     --profile campps-nonprod-legacy-admin --region us-east-1
    ```
 
 6. Test one service repository nonprod deploy through GitHub Actions using environment `nonprod`.
