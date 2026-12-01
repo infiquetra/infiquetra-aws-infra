@@ -1,7 +1,7 @@
-"""Plan or apply the reviewed nonproduction deploy-role change set in CI.
+"""Plan or apply nonproduction role changes and verify workload promotion.
 
-The workflow is manual, main-only, and runs this guard immediately before every
-write. It accepts only two proof policies and their existing role attachments.
+The manual nonproduction path checks the reviewed main revision before each write.
+Staging and production verification only reads the approved target stack.
 """
 
 from __future__ import annotations
@@ -624,8 +624,42 @@ def apply(
     return receipt
 
 
+def verify_stack(cfn: Any, account: str, stack: str, template: str) -> None:
+    prefix = f"arn:aws:cloudformation:{REGION}:{account}:stack/{stack}/"
+    [deployed] = cfn.describe_stacks(StackName=stack)["Stacks"]
+    if not deployed["StackId"].startswith(prefix) or deployed["StackStatus"] not in {
+        "CREATE_COMPLETE",
+        "UPDATE_COMPLETE",
+        "UPDATE_ROLLBACK_COMPLETE",
+    }:
+        raise GuardError(f"{stack} did not resolve to a stable target stack")
+    live = _document(
+        cfn.get_template(StackName=deployed["StackId"], TemplateStage="Original")[
+            "TemplateBody"
+        ]
+    )
+    expected = _document(template)
+    if not _template_equal(live, expected) and not _template_equal(
+        live, preserve_deployed_cdk_metadata(live, expected)
+    ):
+        raise GuardError(
+            f"{stack} differs from this revision. Review the workload change set, "
+            "apply it with operator approval, then dispatch a fresh promotion check."
+        )
+
+
 def main() -> int:
     command = sys.argv[1:] if len(sys.argv) > 1 else []
+    if command == ["verify-promotion"]:
+        stack = os.environ["STACK"]
+        verify_stack(
+            boto3.client("cloudformation", region_name=REGION),
+            os.environ["ACCOUNT"],
+            stack,
+            (REPO / "cdk.out" / f"{stack}.template.json").read_text(encoding="utf-8"),
+        )
+        print(f"{stack} matches the approved revision {os.environ['GITHUB_SHA']}")
+        return 0
     if command == ["check"]:
         check_head(os.environ.get("EXPECTED_HEAD", ""), os.environ)
         return 0
@@ -660,7 +694,8 @@ def main() -> int:
         return 0
     if command != ["run"]:
         raise GuardError(
-            "expected check, identity, check-management, check-nonprod or run"
+            "expected check, identity, check-management, check-nonprod, "
+            "run or verify-promotion"
         )
     expected = os.environ.get("EXPECTED_HEAD", "")
     guard = lambda: check_head(expected, os.environ)  # noqa: E731

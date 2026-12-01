@@ -44,7 +44,7 @@ def test_required_pr_job_requests_each_campps_stack_without_lookups() -> None:
 
 
 def _promotion_workflow() -> dict[Any, Any]:
-    path = WORKFLOW.with_name("promote-campps-deploy-roles.yml")
+    path = WORKFLOW.with_name("deploy-campps-nonprod-roles.yml")
     return dict(yaml.safe_load(path.read_text()))
 
 
@@ -54,9 +54,14 @@ def test_promotion_checks_both_protected_targets_with_stack_read_access_only() -
     push = workflow[True]["push"]
     assert push["branches"] == ["main"]
     assert "infiquetra_aws_infra/campps_deploy_roles_stack.py" in push["paths"]
-    assert workflow["permissions"] == {"actions": "read"}
     protection = workflow["jobs"]["protection"]
-    assert "refs/heads/main" in protection["if"]
+    assert protection["permissions"] == {"actions": "read"}
+    assert protection["if"] == (
+        "github.repository == 'infiquetra/infiquetra-aws-infra' && "
+        "github.ref == 'refs/heads/main' && (github.event_name == 'push' || "
+        "(github.event_name == 'workflow_dispatch' && "
+        "inputs.phase == 'verify-promotion'))"
+    )
     job = workflow["jobs"]["verify"]
     assert job["needs"] == "protection"
     assert job["environment"] == "${{ matrix.target }}"
@@ -80,7 +85,9 @@ def test_promotion_checks_both_protected_targets_with_stack_read_access_only() -
             "stack/${{ matrix.stack }}/*"
         ),
     }
-    assert steps[-1]["run"].endswith("-m tools.campps_role_promotion")
+    assert steps[-1]["run"].endswith(
+        "tools/nonprod_deploy_roles_ci.py verify-promotion"
+    )
 
 
 @pytest.mark.parametrize(
