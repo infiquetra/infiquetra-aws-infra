@@ -11,13 +11,15 @@ from decimal import Decimal
 from fnmatch import fnmatchcase
 from pathlib import Path
 from typing import Any
+from unittest.mock import Mock
 
 import boto3
 import pytest
-import yaml  # type: ignore[import-untyped]
+import yaml  # type: ignore[import-untyped,unused-ignore]
 from botocore.stub import Stubber
 
 from tools import nonprod_deploy_roles_ci as guard
+from tools.campps_role_promotion import verify_stack
 
 
 def test_management_bootstrap_source_has_no_persistent_assume_grant() -> None:
@@ -1511,6 +1513,42 @@ def test_pr_validation_runs_the_guard_without_aws_credentials() -> None:
     commands = "\n".join(step.get("run", "") for step in job["steps"])
     assert "tests/unit/test_nonprod_deploy_roles_ci.py" in commands
     assert "github-oidc-bootstrap/tests/unit/test_github_oidc_stack.py" in commands
-    assert "app_campps_nonprod_roles_ci.py" in commands
-    assert "CamppsNonProdDeployRolesStack" in commands
     assert "nonprod-role-ci-guards" in workflow["jobs"]["validation-summary"]["needs"]
+
+
+@pytest.mark.parametrize("result", ["match", "analytics", "policy", "target", "busy"])
+def test_promotion_checks_the_original_template_of_the_stable_target(
+    result: str,
+) -> None:
+    account, stack = "050922968859", "CamppsStagingDeployRolesStack"
+    stack_id = f"arn:aws:cloudformation:us-east-1:{account}:stack/{stack}/123"
+    old, changed = _templates()
+    expected = changed if result == "policy" else deepcopy(old)
+    if result == "analytics":
+        expected["Resources"]["CDKMetadata"]["Properties"]["Analytics"] = "new"
+    cfn = Mock()
+    cfn.describe_stacks.return_value = {
+        "Stacks": [
+            {
+                "StackId": stack_id.replace(account, guard.ACCOUNT)
+                if result == "target"
+                else stack_id,
+                "StackStatus": "UPDATE_IN_PROGRESS"
+                if result == "busy"
+                else "UPDATE_COMPLETE",
+            }
+        ]
+    }
+    cfn.get_template.return_value = {"TemplateBody": json.dumps(old)}
+    if result in {"target", "busy", "policy"}:
+        with pytest.raises(guard.GuardError):
+            verify_stack(cfn, account, stack, json.dumps(expected))
+    else:
+        verify_stack(cfn, account, stack, json.dumps(expected))
+    cfn.describe_stacks.assert_called_once_with(StackName=stack)
+    if result in {"target", "busy"}:
+        cfn.get_template.assert_not_called()
+    else:
+        cfn.get_template.assert_called_once_with(
+            StackName=stack_id, TemplateStage="Original"
+        )

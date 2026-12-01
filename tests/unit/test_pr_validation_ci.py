@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import re
 import subprocess
@@ -9,7 +10,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-import yaml  # type: ignore[import-untyped]
+import yaml  # type: ignore[import-untyped,unused-ignore]
 
 WORKFLOW = Path(__file__).parents[2] / ".github/workflows/pull-request-validation.yml"
 REQUIRED_JOBS = (
@@ -24,6 +25,118 @@ REQUIRED_JOBS = (
 
 def _jobs() -> dict[str, Any]:
     return dict(yaml.safe_load(WORKFLOW.read_text())["jobs"])
+
+
+def test_required_pr_job_requests_each_campps_stack_without_lookups() -> None:
+    jobs = _jobs()
+    job = jobs["nonprod-role-ci-guards"]
+    assert job["permissions"] == {"contents": "read"}
+    assert "nonprod-role-ci-guards" in jobs["validation-summary"]["needs"]
+    step = next(s for s in job["steps"] if s.get("id") == "campps-synth")
+    synth, check = step["run"].split("for stack in")
+    assert (
+        "--app 'python3 app_campps_bootstrap.py'" in synth and "--no-lookups" in synth
+    )
+    for name in ("NonProd", "Staging", "Production"):
+        assert f"Campps{name}DeployRolesStack" in synth
+        assert f"Campps{name}DeployRolesStack" in check
+    assert "continue-on-error" not in step and "if" not in step
+
+
+def _promotion_workflow() -> dict[Any, Any]:
+    path = WORKFLOW.with_name("promote-campps-deploy-roles.yml")
+    return dict(yaml.safe_load(path.read_text()))
+
+
+def test_promotion_checks_both_protected_targets_with_stack_read_access_only() -> None:
+    workflow = _promotion_workflow()
+    assert set(workflow[True]) == {"push", "workflow_dispatch"}
+    push = workflow[True]["push"]
+    assert push["branches"] == ["main"]
+    assert "infiquetra_aws_infra/campps_deploy_roles_stack.py" in push["paths"]
+    assert workflow["permissions"] == {"actions": "read"}
+    protection = workflow["jobs"]["protection"]
+    assert "refs/heads/main" in protection["if"]
+    job = workflow["jobs"]["verify"]
+    assert job["needs"] == "protection"
+    assert job["environment"] == "${{ matrix.target }}"
+    targets = job["strategy"]["matrix"]["include"]
+    assert [(t["target"], t["stack"], t["account"]) for t in targets] == [
+        ("staging", "CamppsStagingDeployRolesStack", "050922968859"),
+        ("production", "CamppsProductionDeployRolesStack", "431643435299"),
+    ]
+    steps = job["steps"]
+    assert "/approvals" in steps[0]["run"]
+    credentials = next(
+        s for s in steps if "configure-aws-credentials" in s.get("uses", "")
+    )
+    assert credentials["with"]["allowed-account-ids"] == "${{ matrix.account }}"
+    [statement] = json.loads(credentials["with"]["inline-session-policy"])["Statement"]
+    assert statement == {
+        "Effect": "Allow",
+        "Action": ["cloudformation:DescribeStacks", "cloudformation:GetTemplate"],
+        "Resource": (
+            "arn:aws:cloudformation:us-east-1:${{ matrix.account }}:"
+            "stack/${{ matrix.stack }}/*"
+        ),
+    }
+    assert steps[-1]["run"].endswith("-m tools.campps_role_promotion")
+
+
+@pytest.mark.parametrize(
+    ("rules", "approved", "success"),
+    [
+        ([], True, False),
+        ([{"type": "wait_timer"}], True, False),
+        ([{"type": "required_reviewers", "reviewers": []}], True, False),
+        (
+            [{"type": "required_reviewers", "reviewers": [{"type": "Team"}]}],
+            False,
+            False,
+        ),
+        ([{"type": "required_reviewers", "reviewers": [{"type": "Team"}]}], True, True),
+    ],
+)
+def test_push_checks_cannot_pass_without_target_protection_and_approval(
+    rules: list[dict[str, Any]], approved: bool, success: bool
+) -> None:
+    jobs = _promotion_workflow()["jobs"]
+    preflight = jobs["protection"]["steps"][0]["run"]
+    approval = jobs["verify"]["steps"][0]["run"]
+    stub = """
+    gh() {
+      case "$2" in
+        */environments/staging) echo "$STAGING_ENV" ;;
+        */environments/production) echo "$PRODUCTION_ENV" ;;
+        */git/ref/heads/main) echo "$GITHUB_SHA" ;;
+        */approvals) echo "$APPROVALS" ;;
+        *) return 1 ;;
+      esac
+    }
+    """
+    review = {
+        "state": "approved",
+        "user": {"type": "User"},
+        "environments": [{"name": "staging" if approved else "production"}],
+    }
+    result = subprocess.run(
+        ["bash", "-e", "-c", stub + preflight + approval],
+        env={
+            **os.environ,
+            "GITHUB_REPOSITORY": "owner/repo",
+            "GITHUB_RUN_ATTEMPT": "1",
+            "GITHUB_SHA": "a" * 40,
+            "STAGING_ENV": json.dumps({"name": "staging", "protection_rules": rules}),
+            "PRODUCTION_ENV": json.dumps(
+                {"name": "production", "protection_rules": rules}
+            ),
+            "TARGET": "staging",
+            "APPROVALS": json.dumps([review]),
+        },
+        check=False,
+        capture_output=True,
+    )
+    assert (result.returncode == 0) == success, result.stderr
 
 
 def _run_summary(
