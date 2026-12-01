@@ -93,8 +93,15 @@ jobs:
         env:
           PYTHONPATH: .:github-oidc-bootstrap
         run: uv run --frozen pytest tests/unit/test_nonprod_deploy_roles_ci.py tests/unit/test_nonprod_role_bootstrap_ci.py github-oidc-bootstrap/tests/unit/test_github_oidc_stack.py
-      - name: Synthesize only the nonproduction deploy-role stack
-        run: uv run --frozen python "$GITHUB_WORKSPACE/tools/locked_cdk.py" synth --app 'python3 app_campps_nonprod_roles_ci.py' CamppsNonProdDeployRolesStack --quiet
+      - name: Synthesize all three CAMPPS deploy-role stacks offline
+        id: campps-synth
+        run: |
+          uv run --frozen python "$GITHUB_WORKSPACE/tools/locked_cdk.py" synth \
+            --app 'python3 app_campps_bootstrap.py' --no-lookups --quiet \
+            CamppsNonProdDeployRolesStack CamppsStagingDeployRolesStack CamppsProductionDeployRolesStack
+          for stack in CamppsNonProdDeployRolesStack CamppsStagingDeployRolesStack CamppsProductionDeployRolesStack; do
+            test -s "cdk.out/${stack}.template.json"
+          done
 
   unit-tests:
     name: 🧪 Offline Unit Tests
@@ -184,11 +191,11 @@ jobs:
               echo "❌ **Monitoring IAM**: Validation failed"
             fi
 
-            # Nonproduction deploy-role CI guards
+            # Nonproduction change-set guards and all three workload templates
             if [[ "$NONPROD_ROLE_CI_GUARDS_RESULT" == "success" ]]; then
-              echo "✅ **Nonprod deploy-role CI guards**: Tests and synthesis passed"
+              echo "✅ **CAMPPS deploy roles**: Guard tests passed and all three stacks synthesized"
             else
-              echo "❌ **Nonprod deploy-role CI guards**: Validation failed"
+              echo "❌ **CAMPPS deploy roles**: Guard tests or stack synthesis failed"
             fi
 
             # Offline unit suite and public SDLC publishing template

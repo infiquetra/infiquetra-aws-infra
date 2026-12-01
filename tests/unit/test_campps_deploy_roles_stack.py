@@ -2,8 +2,12 @@
 
 import hashlib
 import json
+import os
+import subprocess
+import sys
 from collections.abc import Iterable
 from fnmatch import fnmatchcase
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -32,6 +36,31 @@ DEPLOY_ENVIRONMENTS: tuple[DeployEnvironment, ...] = (
     "staging",
     "production",
 )
+
+
+def test_bootstrap_app_emits_all_three_workload_templates(tmp_path: Path) -> None:
+    subprocess.run(
+        [sys.executable, "app_campps_bootstrap.py"],
+        cwd=Path(__file__).parents[2],
+        env={**os.environ, "CDK_OUTDIR": str(tmp_path)},
+        check=True,
+    )
+    artifacts = json.loads((tmp_path / "manifest.json").read_text())["artifacts"]
+    stacks = {
+        name: artifact
+        for name, artifact in artifacts.items()
+        if artifact["type"] == "aws:cloudformation:stack"
+    }
+    accounts = {
+        "CamppsNonProdDeployRolesStack": "477152411873",
+        "CamppsStagingDeployRolesStack": "050922968859",
+        "CamppsProductionDeployRolesStack": "431643435299",
+    }
+    assert stacks.keys() == accounts.keys()
+    for name, account in accounts.items():
+        assert stacks[name]["environment"] == f"aws://{account}/us-east-1"
+        template = tmp_path / stacks[name]["properties"]["templateFile"]
+        assert json.loads(template.read_text())["Resources"]
 
 
 def synth_template(target_environment: DeployEnvironment = "nonprod") -> Template:

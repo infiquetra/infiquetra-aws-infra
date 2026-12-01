@@ -1,5 +1,49 @@
 # DECISIONS
 
+## 2026-11-30 — Require evidence that CAMPPS role changes reached staging and production
+
+Issue #155 uses a read-only promotion gate. Pull requests synthesize the three
+workload stacks from `app_campps_bootstrap.py` with account lookups disabled.
+On relevant merges to main, **Manage CAMPPS deploy roles** checks for
+required reviewers on both GitHub Environments. Each Environment then needs its
+own approval on that run before the job can obtain workload credentials. The
+job compares the stable stack's original CloudFormation template with the
+template from that commit. Only the CDK analytics value may differ. This
+checks which template was deployed. Physical resource drift requires a separate
+CloudFormation drift inspection.
+
+**Rationale.** The existing nonprod change-set guard allows specific policy
+changes in one account. Giving that job authority in two more accounts would
+discard its reviewed scope. Operators retain responsibility for reviewing and
+applying a change set limited to the named workload stack, staging first.
+Missing stacks, unreadable templates, missing approvals and differences leave
+the promotion check unsuccessful. After applying a reviewed update, dispatch a
+fresh run on current main with the `verify-promotion` phase and approve each
+Environment to record the result. The workflow and helper use paths the foundation
+workflow already ignores so a promotion-only merge skips management-account
+deployment. The nonproduction `plan` and `apply` phases require manual dispatch.
+
+**Prerequisites.** The GitHub Environments API returned zero Environments on
+2026-11-30. A repository administrator must create `staging` and `production`,
+configure a required reviewer or team on each, and restrict deployment branches
+to `main`. In each target account in `us-east-1`, verify the CDK bootstrap
+and workload stack exist. Obtain operator authorization before provisioning
+the reader role `campps-deploy-roles-promotion-reader`. Its OpenID Connect
+trust must allow `sts:AssumeRoleWithWebIdentity` from that account's GitHub
+provider, with audience `sts.amazonaws.com` and exact subject
+`repo:infiquetra/infiquetra-aws-infra:environment:staging` or
+`repo:infiquetra/infiquetra-aws-infra:environment:production`, respectively.
+Grant only `cloudformation:DescribeStacks` and `cloudformation:GetTemplate`
+on the matching `stack/<stack-name>/*` resource.
+
+| Environment | Account | Workload stack |
+| --- | --- | --- |
+| staging | `050922968859` | `CamppsStagingDeployRolesStack` |
+| production | `431643435299` | `CamppsProductionDeployRolesStack` |
+
+**Revisit when** workload owners authorize CI to prepare or execute change sets
+in either account.
+
 ## 2026-11-25 — Provision a single `caliber-nonprod` account with a $50/mo budget alarm
 
 **Decision.** Under `Apps`, create `Caliber / NonProd` containing one workload

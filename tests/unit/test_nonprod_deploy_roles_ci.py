@@ -11,10 +11,11 @@ from decimal import Decimal
 from fnmatch import fnmatchcase
 from pathlib import Path
 from typing import Any
+from unittest.mock import Mock
 
 import boto3
 import pytest
-import yaml  # type: ignore[import-untyped]
+import yaml  # type: ignore[import-untyped,unused-ignore]
 from botocore.stub import Stubber
 
 from tools import nonprod_deploy_roles_ci as guard
@@ -1409,6 +1410,39 @@ def test_management_workflow_excludes_only_this_path_when_all_files_match() -> N
     assert "app.py" not in ignored
 
 
+def test_promotion_only_merge_skips_foundation_but_mixed_merge_selects_it() -> None:
+    root = Path(__file__).parents[2]
+    workflow = yaml.safe_load(
+        (root / ".github/workflows/deploy-infrastructure.yml").read_text()
+    )
+    push = workflow[True]["push"]
+    assert push["branches"] == ["main"]
+    ignored = set(push["paths-ignore"])
+    promotion_files = {
+        ".github/workflows/deploy-campps-nonprod-roles.yml",
+        ".github/workflows/pull-request-validation.yml",
+        "tools/nonprod_deploy_roles_ci.py",
+        "tests/unit/test_campps_deploy_roles_stack.py",
+        "tests/unit/test_nonprod_deploy_roles_ci.py",
+        "tests/unit/test_pr_validation_ci.py",
+        "docs/engineering-journal/DECISIONS.md",
+    }
+    # Include any new workflow or helper watched by a promotion push.
+    for path in (root / ".github/workflows").glob("*.yml"):
+        source = path.read_text()
+        if "CamppsProductionDeployRolesStack" not in source:
+            continue
+        push_paths = yaml.safe_load(source)[True].get("push", {}).get("paths", [])
+        if push_paths:
+            promotion_files.add(path.relative_to(root).as_posix())
+            promotion_files.update(
+                p for p in push_paths if p.startswith((".github/workflows/", "tools/"))
+            )
+    assert promotion_files <= ignored, promotion_files - ignored
+    organization = "infiquetra_aws_infra/organization_stack.py"
+    assert (promotion_files | {organization}) - ignored == {organization}
+
+
 def test_deploy_workflow_is_manual_main_only_and_uses_restricted_session() -> None:
     workflow = yaml.safe_load(
         (
@@ -1416,9 +1450,18 @@ def test_deploy_workflow_is_manual_main_only_and_uses_restricted_session() -> No
             / ".github/workflows/deploy-campps-nonprod-roles.yml"
         ).read_text()
     )
-    assert set(workflow[True]) == {"workflow_dispatch"}
+    assert workflow[True]["workflow_dispatch"]["inputs"]["phase"]["options"] == [
+        "plan",
+        "apply",
+        "verify-promotion",
+    ]
     job = workflow["jobs"]["deploy"]
-    assert "refs/heads/main" in job["if"]
+    assert job["if"] == (
+        "github.repository == 'infiquetra/infiquetra-aws-infra' && "
+        "github.ref == 'refs/heads/main' && github.event_name == 'workflow_dispatch' "
+        "&& (inputs.phase == 'plan' || inputs.phase == 'apply')"
+    )
+    assert job["concurrency"]["group"] == "campps-nonprod-deploy-roles"
     steps = job["steps"]
     run = [step.get("run", "") for step in steps]
     check_index = next(
@@ -1511,6 +1554,42 @@ def test_pr_validation_runs_the_guard_without_aws_credentials() -> None:
     commands = "\n".join(step.get("run", "") for step in job["steps"])
     assert "tests/unit/test_nonprod_deploy_roles_ci.py" in commands
     assert "github-oidc-bootstrap/tests/unit/test_github_oidc_stack.py" in commands
-    assert "app_campps_nonprod_roles_ci.py" in commands
-    assert "CamppsNonProdDeployRolesStack" in commands
     assert "nonprod-role-ci-guards" in workflow["jobs"]["validation-summary"]["needs"]
+
+
+@pytest.mark.parametrize("result", ["match", "analytics", "policy", "target", "busy"])
+def test_promotion_checks_the_original_template_of_the_stable_target(
+    result: str,
+) -> None:
+    account, stack = "050922968859", "CamppsStagingDeployRolesStack"
+    stack_id = f"arn:aws:cloudformation:us-east-1:{account}:stack/{stack}/123"
+    old, changed = _templates()
+    expected = changed if result == "policy" else deepcopy(old)
+    if result == "analytics":
+        expected["Resources"]["CDKMetadata"]["Properties"]["Analytics"] = "new"
+    cfn = Mock()
+    cfn.describe_stacks.return_value = {
+        "Stacks": [
+            {
+                "StackId": stack_id.replace(account, guard.ACCOUNT)
+                if result == "target"
+                else stack_id,
+                "StackStatus": "UPDATE_IN_PROGRESS"
+                if result == "busy"
+                else "UPDATE_COMPLETE",
+            }
+        ]
+    }
+    cfn.get_template.return_value = {"TemplateBody": json.dumps(old)}
+    if result in {"target", "busy", "policy"}:
+        with pytest.raises(guard.GuardError):
+            guard.verify_stack(cfn, account, stack, json.dumps(expected))
+    else:
+        guard.verify_stack(cfn, account, stack, json.dumps(expected))
+    cfn.describe_stacks.assert_called_once_with(StackName=stack)
+    if result in {"target", "busy"}:
+        cfn.get_template.assert_not_called()
+    else:
+        cfn.get_template.assert_called_once_with(
+            StackName=stack_id, TemplateStage="Original"
+        )
