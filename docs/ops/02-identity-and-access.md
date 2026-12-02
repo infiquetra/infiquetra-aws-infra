@@ -2,6 +2,21 @@
 
 Who can log in, with what permissions, and how those permissions are wired together.
 
+## CAMPPS sign-in and deployment identities
+
+WorkOS AuthKit handles hosted sign-in for CAMPPS product users. Operators use
+AWS IAM Identity Center to access AWS accounts. GitHub Actions assumes the
+deployment role for each service through OpenID Connect. The service registry
+and the deployment role stack define the repository and environment that each
+role trusts. See the [service registry](../../infiquetra_aws_infra/campps_service_registry.py)
+and [deployment roles](../../infiquetra_aws_infra/campps_deploy_roles_stack.py).
+
+On 2026-11-29, the operator retired the two legacy Amazon Cognito test user
+pools and the associated identity pool in CAMPPS nonproduction. Keep these
+resources retired. When a test needs AWS access, use its assigned QA permission
+set or repository test role. The three legacy roles retained
+after cleanup must stay free of inline and attached policies.
+
 ## Top-level facts
 
 | Field | Value |

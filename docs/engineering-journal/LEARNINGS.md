@@ -1,5 +1,20 @@
 # LEARNINGS
 
+## 2026-12-02 — Record product sign-in and deployment identities separately
+
+**Evidence.** The [access runbook](../ops/02-identity-and-access.md) records
+the retirement of the nonproduction Cognito test pools. The
+[identity stack tests](../../tests/unit/test_sso_stack.py) check the
+source-managed roles and the GitHub repository subjects allowed to assume them.
+
+**Mechanism.** Removing a test identity pool can leave its roles and attached
+permissions in the account. The deployment role inventory comes from the
+service registry. Product sign-in through WorkOS AuthKit requires no entry
+in that inventory.
+
+**Generalizable rule.** When retiring an identity provider, check both the
+provider's resources and the permissions on the roles it used.
+
 ## 2026-11-23 — Verify immutable GitHub subjects at the repository
 
 **Evidence.** For issue #194, GitHub's repository OpenID Connect settings

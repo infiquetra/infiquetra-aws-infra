@@ -5,6 +5,8 @@ from fnmatch import fnmatchcase
 from aws_cdk import App, Environment
 from aws_cdk.assertions import Match, Template
 
+from infiquetra_aws_infra.campps_deploy_roles_stack import CamppsDeployRolesStack
+from infiquetra_aws_infra.campps_service_registry import CAMPPS_SERVICE_REPOSITORIES
 from infiquetra_aws_infra.organization_stack import OrganizationStack
 from infiquetra_aws_infra.sso_stack import SSOStack
 
@@ -23,6 +25,128 @@ def synth_template() -> Template:
         env=Environment(account="645166163764", region="us-east-1"),
     )
     return Template.from_stack(sso_stack)
+
+
+def _as_list(value: str | dict | list) -> list:
+    return value if isinstance(value, list) else [value]
+
+
+def _assert_no_wildcard_role_assumption(policy: dict, identity: str) -> None:
+    for statement in _as_list(policy.get("Statement", [])):
+        if statement["Effect"] != "Allow":
+            continue
+        action_key = "NotAction" if "NotAction" in statement else "Action"
+        includes_assume_role = any(
+            fnmatchcase("sts:assumerole", pattern.lower())
+            for pattern in _as_list(statement[action_key])
+        )
+        if action_key == "NotAction":
+            includes_assume_role = not includes_assume_role
+        if not includes_assume_role:
+            continue
+        assert "NotResource" not in statement, identity
+        for resource in _as_list(statement["Resource"]):
+            assert isinstance(resource, str), (identity, resource)
+            assert "*" not in resource and "?" not in resource, (identity, resource)
+
+
+def test_campps_human_permissions_exclude_wildcard_role_assumption() -> None:
+    template = synth_template()
+    permissions = template.find_resources("AWS::SSO::PermissionSet")
+    managed = {
+        "CAMPPSQAReadOnly": ["arn:aws:iam::aws:policy/job-function/ViewOnlyAccess"]
+    }
+    for resource in permissions.values():
+        props = resource["Properties"]
+        name = props["Name"]
+        _assert_no_wildcard_role_assumption(props.get("InlinePolicy", {}), name)
+        if name.startswith("CAMPPS") and name != "CAMPPSProdBreakGlassAdmin":
+            assert props.get("ManagedPolicies", []) == managed.get(name, []), name
+            assert "CustomerManagedPolicyReferences" not in props
+    # Operators use permission sets. A legacy test role or pool needs review.
+    template.resource_count_is("AWS::IAM::Role", 0)
+    assert not any(
+        r["Type"].startswith("AWS::Cognito::")
+        for r in template.to_json()["Resources"].values()
+    )
+
+
+def test_nonprod_deployment_and_test_roles_trust_only_their_github_subjects() -> None:
+    stack = CamppsDeployRolesStack(
+        App(),
+        "TestNonprodDeployRoles",
+        target_environment="nonprod",
+        env=Environment(account="000000000000", region="us-east-1"),
+    )
+    template = Template.from_stack(stack)
+    resources = template.to_json()["Resources"]
+    assert not any(r["Type"].startswith("AWS::Cognito::") for r in resources.values())
+    (provider_id,) = template.find_resources("AWS::IAM::OIDCProvider")
+    host = "token.actions.githubusercontent.com"
+    provider = resources[provider_id]["Properties"]
+    assert provider["Url"] == f"https://{host}"
+    assert provider["ClientIdList"] == ["sts.amazonaws.com"]
+
+    test_subjects = {
+        "campps-coppa-consent-gha-ci-readonly-role": [
+            "repo:infiquetra/campps-coppa-consent:ref:refs/heads/main",
+            "repo:infiquetra/campps-coppa-consent:pull_request",
+        ],
+        "campps-e2e-canary-nonprod-gha-live-proof-role": (
+            "repo:infiquetra/campps-e2e-canary:environment:nonprod"
+        ),
+        "campps-web-app-nonprod-gha-live-test-role": (
+            "repo:infiquetra/campps-web-app:environment:nonprod-live-tests"
+        ),
+    }
+    subjects = {
+        f"campps-{service.name}-nonprod-gha-deploy-role": (
+            f"repo:{service.repository}:environment:nonprod"
+        )
+        for service in CAMPPS_SERVICE_REPOSITORIES
+        if "nonprod" in service.environments
+    } | test_subjects
+    roles = template.find_resources("AWS::IAM::Role")
+    assert {r["Properties"]["RoleName"] for r in roles.values()} == subjects.keys()
+    test_role_targets = []
+    for logical_id, role in roles.items():
+        props = role["Properties"]
+        name = props["RoleName"]
+        assert props["AssumeRolePolicyDocument"]["Statement"] == [
+            {
+                "Effect": "Allow",
+                "Action": "sts:AssumeRoleWithWebIdentity",
+                "Principal": {"Federated": {"Fn::GetAtt": [provider_id, "Arn"]}},
+                "Condition": {
+                    "StringEquals": {
+                        f"{host}:aud": "sts.amazonaws.com",
+                        f"{host}:sub": subjects[name],
+                    }
+                },
+            }
+        ], name
+        if name in test_subjects:
+            test_role_targets.extend([name, {"Ref": logical_id}])
+            for policy in props.get("Policies", []):
+                _assert_no_wildcard_role_assumption(policy["PolicyDocument"], name)
+            for ref in props.get("ManagedPolicyArns", []):
+                policy = resources[ref["Ref"]]["Properties"]
+                _assert_no_wildcard_role_assumption(policy["PolicyDocument"], name)
+
+    # A policy can also attach itself to a role, independently of the role resource.
+    for resource in resources.values():
+        props = resource.get("Properties", {})
+        if resource["Type"] == "AWS::IAM::RolePolicy":
+            targets = [props["RoleName"]]
+        elif resource["Type"] in {"AWS::IAM::Policy", "AWS::IAM::ManagedPolicy"}:
+            targets = props.get("Roles", [])
+        else:
+            continue
+        for target in targets:
+            if target in test_role_targets:
+                _assert_no_wildcard_role_assumption(
+                    props["PolicyDocument"], str(target)
+                )
 
 
 def _developer_statements() -> list[dict]:
