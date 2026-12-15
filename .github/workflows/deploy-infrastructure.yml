@@ -45,6 +45,19 @@ on:
       - 'app_infiquetra_sdlc_deploy_roles.py'
       - 'infiquetra_aws_infra/infiquetra_sdlc_deploy_roles_stack.py'
       - 'tests/unit/test_infiquetra_sdlc_deploy_roles_stack.py'
+      # The team-hermod QA app deploys manually to campps-nonprod only.
+      # sso_stack.py imports four constants from campps_qa_mail_stack.py;
+      # test_campps_qa_mail_stack.py pins them, because changing one needs a
+      # manual foundation deploy now that this file is ignored here.
+      - 'app_campps_qa_mail.py'
+      - 'infiquetra_aws_infra/campps_qa_mail_stack.py'
+      - 'infiquetra_aws_infra/hermod_qa_nonprod_stack.py'
+      - 'infiquetra_aws_infra/lambda_src/qa_mail_reader/handler.py'
+      - 'infiquetra_aws_infra/lambda_src/qa_cognito_seeder/handler.py'
+      - 'tests/unit/test_campps_qa_mail_stack.py'
+      - 'tests/unit/test_hermod_qa_nonprod_stack.py'
+      - 'tests/unit/test_qa_mail_reader_handler.py'
+      - 'tests/unit/test_qa_cognito_seeder_handler.py'
   workflow_dispatch:
     inputs:
       environment:

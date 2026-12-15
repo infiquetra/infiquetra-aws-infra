@@ -4,6 +4,12 @@ Routes (GET, query string):
   ?action=list&to=<addr>&hours=<N>     newest first, recipient match
   ?action=get&id=<message-id>[&mark_read=1]
 Only objects under ``inbound/`` in the QA mail bucket are ever read.
+
+``get`` also returns structured ``otp_codes`` and ``magic_links``. A message whose
+MIME structure or charset cannot be decoded still returns: extraction falls
+back to the raw body text, ``extraction`` says ``raw_fallback`` and
+``parse_error`` names the failure. The message ID is the ``mail.messageId`` in
+the ``campps-qa-mail-events`` queue notifications.
 """
 
 from __future__ import annotations
@@ -29,6 +35,21 @@ ID_RE = re.compile(r"^[A-Za-z0-9_\-]{1,128}$")
 ADDR_RE = re.compile(r"^[^@\s]+@[A-Za-z0-9.\-]+$")
 RECEIVED_FOR_RE = re.compile(r"\bfor\s+<?([^\s<>;]+@[^\s<>;]+)>?", re.IGNORECASE)
 LINK_RE = re.compile(r"https?://[^\s\"'<>)\]]+")
+# A 4-8 digit code shortly after a word that announces it ("Your code is 123456").
+OTP_CONTEXT_RE = re.compile(
+    r"\b(?:code|otp|passcode|pin|one[- ]time|verification|verify|security)\b"
+    r"[^0-9\n]{0,40}?\b(\d{4,8})\b",
+    re.IGNORECASE,
+)
+# A 4-8 digit code alone on its line (common in HTML templates); used only when
+# no announced code is found, to avoid picking up unrelated numbers.
+OTP_LINE_RE = re.compile(r"^\s*(\d{4,8})\s*$", re.MULTILINE)
+MAGIC_LINK_HINT_RE = re.compile(
+    r"token|code=|magic|verif|confirm|invite|sign[-_]?in|login|auth|oobcode|reset",
+    re.IGNORECASE,
+)
+NOT_MAGIC_LINK_RE = re.compile(r"unsubscribe|preferences|privacy", re.IGNORECASE)
+HTML_TAG_RE = re.compile(r"<[^>]*>")
 
 _s3: Any = None
 
@@ -123,16 +144,89 @@ def extract_links(*bodies: str | None) -> list[str]:
     return links
 
 
+def _visible_text(html: str | None) -> str:
+    """HTML with tags turned into line breaks, so a code in its own cell is a line."""
+    return HTML_TAG_RE.sub("\n", html or "").replace("&nbsp;", " ")
+
+
+def extract_otp_codes(text: str | None, html: str | None) -> list[str]:
+    """Codes announced by a keyword first; lone-line codes only if none are."""
+    sources = [text or "", _visible_text(html)]
+    for pattern in (OTP_CONTEXT_RE, OTP_LINE_RE):
+        codes: list[str] = []
+        for source in sources:
+            for code in pattern.findall(source):
+                if code not in codes:
+                    codes.append(code)
+        if codes:
+            return codes
+    return []
+
+
+def extract_magic_links(links: list[str]) -> list[str]:
+    """Links that look like sign-in, verification or invitation links."""
+    return [
+        link
+        for link in links
+        if MAGIC_LINK_HINT_RE.search(link) and not NOT_MAGIC_LINK_RE.search(link)
+    ]
+
+
+class ParsedMail:
+    def __init__(self) -> None:
+        self.msg: EmailMessage | None = None
+        self.headers: dict[str, str] = {}
+        self.text: str | None = None
+        self.html: str | None = None
+        self.parse_error: str | None = None
+
+
+def parse_message(raw: bytes) -> ParsedMail:
+    """Parse a stored message; never raises on malformed MIME, headers or charset.
+
+    Headers and bodies are parsed separately, so an undecodable body keeps the
+    sender, recipients and subject. ``msg`` is set only when headers parsed.
+    """
+    parsed = ParsedMail()
+    try:
+        msg = BytesParser(policy=policy.default).parsebytes(raw)
+        assert isinstance(msg, EmailMessage)  # nosec B101 - policy.default type
+        headers = {k: str(v) for k, v in msg.items()}
+        recipients(msg)
+    except Exception as exc:  # any header failure: fallback
+        parsed.parse_error = type(exc).__name__
+        return parsed
+    parsed.msg, parsed.headers = msg, headers
+    try:
+        text_part = msg.get_body(preferencelist=("plain",))
+        html_part = msg.get_body(preferencelist=("html",))
+        parsed.text = text_part.get_content() if text_part is not None else None
+        parsed.html = html_part.get_content() if html_part is not None else None
+    except Exception as exc:  # e.g. LookupError: unknown charset
+        parsed.parse_error = type(exc).__name__
+        parsed.text = parsed.html = None
+    return parsed
+
+
+def raw_body_text(raw: bytes) -> str:
+    """Best-effort body text: everything after the first blank line, decoded."""
+    for separator in (b"\r\n\r\n", b"\n\n"):
+        if separator in raw:
+            raw = raw.split(separator, 1)[1]
+            break
+    return raw.decode("utf-8", errors="replace")
+
+
 def get_message(message_id: str, mark_read: bool) -> dict[str, Any]:
     key = key_for(message_id)
     s3 = _client()
     obj = s3.get_object(Bucket=BUCKET, Key=key)
-    msg = BytesParser(policy=policy.default).parsebytes(obj["Body"].read())
-    assert isinstance(msg, EmailMessage)  # nosec B101 - policy.default type
-    text_part = msg.get_body(preferencelist=("plain",))
-    html_part = msg.get_body(preferencelist=("html",))
-    text = text_part.get_content() if text_part is not None else None
-    html = html_part.get_content() if html_part is not None else None
+    raw = obj["Body"].read()
+    parsed = parse_message(raw)
+    text, html = parsed.text, parsed.html
+    fallback = text is None and html is None
+    if fallback:
+        text = raw_body_text(raw)
 
     tags = s3.get_object_tagging(Bucket=BUCKET, Key=key).get("TagSet", [])
     was_read = any(t["Key"] == "qa-read" for t in tags)
@@ -143,13 +237,29 @@ def get_message(message_id: str, mark_read: bool) -> dict[str, Any]:
             Tagging={"TagSet": [*tags, {"Key": "qa-read", "Value": "true"}]},
         )
 
-    result = summarize(message_id, msg, obj.get("LastModified"))
+    modified = obj.get("LastModified")
+    if parsed.msg is not None:
+        result = summarize(message_id, parsed.msg, modified)
+    else:
+        result = {
+            "id": message_id,
+            "received": modified,
+            "from": parsed.headers.get("From", ""),
+            "to": [],
+            "subject": parsed.headers.get("Subject", ""),
+            "date": parsed.headers.get("Date", ""),
+        }
+    links = extract_links(text, html)
     result.update(
         {
-            "headers": {k: str(v) for k, v in msg.items()},
+            "headers": parsed.headers,
             "text": text,
             "html": html,
-            "links": extract_links(text, html),
+            "links": links,
+            "otp_codes": extract_otp_codes(text, html),
+            "magic_links": extract_magic_links(links),
+            "extraction": "raw_fallback" if fallback else "mime",
+            "parse_error": parsed.parse_error,
             "read": was_read or mark_read,
         }
     )

@@ -1,5 +1,29 @@
 # LEARNINGS
 
+## 2026-12-15 — Grant SES its SNS publish yourself, and check what ignored files export
+
+**Evidence.** In aws-cdk-lib 2.207.0, the `bind()` of `aws_ses_actions.S3`
+(`aws-ses-actions/lib/s3.js`) adds an SES `s3:PutObject` bucket statement. It
+passes `topic` through only as `topicArn`, with no SNS topic policy.
+`CamppsQaMailStack` therefore adds `AllowSESPublishFromQaReceiptRule` itself
+([stack](../../infiquetra_aws_infra/campps_qa_mail_stack.py),
+[test](../../tests/unit/test_campps_qa_mail_stack.py)). Separately,
+`sso_stack.py` imports four constants from `campps_qa_mail_stack.py`, a file
+`deploy-infrastructure.yml` now ignores. `test_sso_shared_constants_are_pinned`
+pins them.
+
+**Mechanism.** CDK adds the resource permission for the resource it treats as
+the action's target, the bucket. It does not add one for the optional
+notification topic. Without the statement, SES would save the message but fail
+to publish. A `paths-ignore` entry stops a workflow from running when the file
+changes. Stacks that import the file still pick up the change at their next
+deployment, whenever that is.
+
+**Generalizable rule.** When a CDK construct takes an optional secondary
+resource, read its `bind()` to see which permissions it creates. Before adding
+a file to `paths-ignore`, check whether a deployed stack imports it, and pin
+what it imports.
+
 ## 2026-12-02 — Record product sign-in and deployment identities separately
 
 **Evidence.** The [access runbook](../ops/02-identity-and-access.md) records

@@ -1,5 +1,89 @@
 # DECISIONS
 
+## 2026-12-15 — Give team-hermod unattended nonprod QA access through IAM Roles Anywhere
+
+Issue #200 adds `HermodQaNonprodStack` and extends `CamppsQaMailStack`, both in
+`app_campps_qa_mail.py`, which deploys manually to `campps-nonprod`
+(`477152411873`) only. Both stacks refuse to synthesize for any other account
+or region.
+
+**Decision.**
+
+- *Trust.* An IAM Roles Anywhere trust anchor of type `CERTIFICATE_BUNDLE`
+  holds the Home Lab step-ca root. Its PEM arrives as the CloudFormation
+  parameter `TrustAnchorCertificateBundle`. The parameter's pattern accepts
+  certificate blocks only, so a private key cannot be pasted in. One profile
+  (`hermod-qa-nonprod`) issues one-hour sessions. Both roles' trust statements
+  require `aws:SourceArn` equal to the trust anchor ARN. They also require the
+  X.509 subject CN `hermod.infiquetra.com` or `jeffs-mac-mini.infiquetra.com`
+  and the subject OU `team-hermod-qa`. Synthesis fails if a CN or the OU is
+  empty or contains a wildcard, or if the session exceeds one hour.
+- *Verifier role.* `HermodQaNonprodVerifierRole` repeats the
+  `CAMPPSQAReadOnly` view: `ViewOnlyAccess` plus the same data-plane denies.
+  It adds three grants. It may consume `campps-qa-mail-events`. It may put
+  and get objects in the evidence bucket. It may not delete objects anywhere.
+- *Cognito seeder.* `HermodQaCognitoSeederRole` may only invoke the Lambda
+  `hermod-qa-cognito-seeder`. That function refuses any address outside
+  `qa.infiquetra.com`, then calls Cognito. Direct `cognito-idp:*` is denied.
+- *Mail arrival.* The existing SES receipt rule's S3 action now names an SNS
+  topic. After SES saves a message to `inbound/`, it publishes a notification
+  with the headers, recipients and message ID, but not the body. The topic
+  delivers raw messages to `campps-qa-mail-events`: 20-second long polling,
+  60-second visibility, and a dead-letter queue after five receives. The
+  reader's `get` now returns `otp_codes`, `magic_links` and an `extraction`
+  field. Mail it cannot decode falls back to the raw text.
+- *Evidence vault.* `infiquetra-qa-artifacts-477152411873` is private,
+  TLS-only and versioned, and is retained when the stack is deleted. Objects
+  expire after 30 days and old versions after 7.
+- *Foundation workflow.* `deploy-infrastructure.yml` ignores every file of
+  this app. `sso_stack.py` imports four constants from
+  `campps_qa_mail_stack.py`, and a test pins them.
+
+**Rationale.** The 4-hour Identity Center session forced an operator sign-in
+for each QA run. A certificate bundle trust anchor costs nothing per month.
+Neither AWS Private CA nor SES Mail Manager is used, because each carries a
+fixed monthly charge. The Cognito admin actions accept only resource-tag IAM
+condition keys (Service Authorization Reference, Amazon Cognito User Pools).
+No IAM policy can restrict them to one email domain, so the domain check must
+run in code. The SNS topic is not KMS encrypted: SES cannot publish to a topic
+that uses the AWS managed SNS key, and a customer managed key adds a fixed
+monthly cost. The notification carries no message body, so no code ever sits
+in SNS or SQS.
+
+**Rejected alternatives.**
+
+- *AWS Private CA:* a fixed monthly charge per CA (issue #200 cites $400 per
+  month for a general-purpose CA).
+- *Committing the root PEM:* home-lab#723 forbids certificates in git.
+- *A CDK context file for the PEM:* every synthesis of this shared app would
+  then need the file, including mail-stack-only work.
+- *An IAM condition on a nonexistent email key:* a condition key the request
+  never carries fails closed, so the role would silently deny everything.
+- *S3 event notifications:* CDK implements them with a custom-resource
+  Lambda that holds `s3:PutBucketNotification` on `*`, and the event carries
+  no recipient.
+- *Leaving the QA app selected by the foundation workflow:* each merge would
+  run a management-account deployment.
+
+**Pre-mortem.**
+
+- If home-lab#723 issues certificates with a different CN or OU, every
+  assumption fails with AccessDenied until these constants change.
+- `campps-qa-mail-events` is one queue with competing consumers. A consumer
+  that releases another persona's message counts toward the five receives, so
+  busy runs can send events to the dead-letter queue. The queue is only a
+  wake-up signal: the bucket and the reader's `list` remain authoritative.
+- The 30-day evidence expiry is a placeholder. The team-hermod journal of
+  2026-10-13 lists the evidence bucket's expiry as Jeff's decision.
+- The runbook records that the operator retired the nonprod Cognito test
+  pools on 2026-11-29, and CAMPPS sign-in uses WorkOS AuthKit. The seeder is
+  dormant unless a pool exists.
+
+**Revisit when.** home-lab#723 settles the certificate subject. Jeff decides
+the evidence retention. The dead-letter queue receives messages during normal
+runs. The Cognito seeder is still unused once team-hermod#53 cuts over; remove
+it then.
+
 ## 2026-11-30 — Require evidence that CAMPPS role changes reached staging and production
 
 Issue #155 uses a read-only promotion gate. Pull requests synthesize the three
