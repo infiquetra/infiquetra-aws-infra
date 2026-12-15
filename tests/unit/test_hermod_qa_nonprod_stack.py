@@ -17,6 +17,7 @@ from infiquetra_aws_infra.campps_qa_mail_stack import CamppsQaMailStack
 from infiquetra_aws_infra.hermod_qa_nonprod_stack import (
     ALLOWED_SUBJECT_CNS,
     ALLOWED_SUBJECT_OU,
+    APPROVED_COGNITO_USER_POOL_IDS,
     PEM_BUNDLE_PATTERN,
     QA_ARTIFACTS_BUCKET_NAME,
     SEEDER_COGNITO_ACTIONS,
@@ -205,8 +206,8 @@ def test_profile_session_is_at_most_one_hour(
         assert role["MaxSessionDuration"] <= 3600
 
 
-@pytest.mark.parametrize("seconds", [3601, 43200, 899])
-def test_session_duration_outside_15_to_60_minutes_is_rejected(seconds: int) -> None:
+@pytest.mark.parametrize("seconds", [3601, 43200, 899, "3600", 3600.0, True, None])
+def test_session_duration_outside_15_to_60_minutes_is_rejected(seconds: Any) -> None:
     with pytest.raises(ValueError, match="seconds"):
         build(session_duration_seconds=seconds)
 
@@ -247,10 +248,17 @@ def test_synth_rejects_any_target_but_campps_nonprod(
         (list(ALLOWED_SUBJECT_CNS), ""),
         (list(ALLOWED_SUBJECT_CNS), "  "),
         (list(ALLOWED_SUBJECT_CNS), "team-*"),
+        # None must not become the string "None".
+        (None, ALLOWED_SUBJECT_OU),
+        ([None], ALLOWED_SUBJECT_OU),
+        (["hermod.infiquetra.com", None], ALLOWED_SUBJECT_OU),
+        ([b"hermod.infiquetra.com"], ALLOWED_SUBJECT_OU),
+        (list(ALLOWED_SUBJECT_CNS), None),
+        (list(ALLOWED_SUBJECT_CNS), 7),
     ],
 )
 def test_synth_rejects_missing_empty_or_wildcard_subject_conditions(
-    cns: Any, ou: str
+    cns: Any, ou: Any
 ) -> None:
     with pytest.raises(ValueError, match=r"X\.509|sequence"):
         build(allowed_subject_cns=cns, allowed_subject_ou=ou)
@@ -348,6 +356,31 @@ def test_evidence_vault_is_private_tls_only_versioned_and_expiring(
     )
 
 
+def test_evidence_cannot_be_overwritten(resources: dict[str, Any]) -> None:
+    """Every object-creating write must send If-None-Match: * (AWS's pattern)."""
+
+    bucket_id = next(k for k, r in resources.items() if r["Type"] == "AWS::S3::Bucket")
+    (policy,) = [
+        r["Properties"]
+        for r in resources.values()
+        if r["Type"] == "AWS::S3::BucketPolicy"
+        and r["Properties"]["Bucket"] == {"Ref": bucket_id}
+    ]
+    statements = _by_sid(policy["PolicyDocument"]["Statement"])
+    deny = statements["DenyOverwritingQaEvidence"]
+    assert deny["Effect"] == "Deny"
+    assert deny["Principal"] == {"AWS": "*"}
+    assert deny["Action"] == "s3:PutObject"
+    assert json.dumps(deny["Resource"]).endswith('"/*"]]}')
+    # Both keys must hold: a missing header, on a write that creates an object.
+    # UploadPart and CreateMultipartUpload are exempt; they cannot send it.
+    assert deny["Condition"] == {
+        "Null": {"s3:if-none-match": "true"},
+        "Bool": {"s3:ObjectCreationOperation": "true"},
+    }
+    assert not [s for s in statements.values() if s["Effect"] == "Allow"]
+
+
 def test_verifier_role_is_read_only_except_mail_events_and_evidence(
     resources: dict[str, Any],
 ) -> None:
@@ -440,27 +473,85 @@ def test_seeder_role_can_only_invoke_the_domain_checking_seeder(
     }
     template.resource_count_is("AWS::Lambda::Url", 0)
 
-    function_role = resources[function_id]["Properties"]["Role"]["Fn::GetAtt"][0]
-    seeding = [
+    # Default deny: no pool is approved, so the function holds no Cognito grant
+    # and its handler is told to refuse every pool.
+    assert APPROVED_COGNITO_USER_POOL_IDS == ()
+    assert not [
+        s for s in _seeder_function_statements(resources) if "cognito" in json.dumps(s)
+    ]
+    assert resources[function_id]["Properties"]["Environment"]["Variables"] == {
+        "APPROVED_USER_POOL_IDS": ""
+    }
+
+
+def _seeder_function_statements(resources: dict[str, Any]) -> list[Any]:
+    function = next(
+        r
+        for r in resources.values()
+        if r["Type"] == "AWS::Lambda::Function"
+        and r["Properties"]["FunctionName"] == SEEDER_FUNCTION_NAME
+    )
+    role = function["Properties"]["Role"]["Fn::GetAtt"][0]
+    return [
         s
         for r in resources.values()
-        if r["Type"] == "AWS::IAM::Policy"
-        and {"Ref": function_role} in r["Properties"]["Roles"]
+        if r["Type"] == "AWS::IAM::Policy" and {"Ref": role} in r["Properties"]["Roles"]
         for s in r["Properties"]["PolicyDocument"]["Statement"]
-        if s.get("Sid") == "SeedNonprodQaUsers"
+    ]
+
+
+def test_an_approved_pool_is_granted_by_exact_arn_only() -> None:
+    pools = ("us-east-1_AbC123", "us-east-1_Zz9")
+    resources = Template.from_stack(build(approved_user_pool_ids=pools)).to_json()[
+        "Resources"
+    ]
+    seeding = [
+        s
+        for s in _seeder_function_statements(resources)
+        if s.get("Sid") == "SeedApprovedQaUserPools"
     ]
     assert len(seeding) == 1
     assert sorted(seeding[0]["Action"]) == sorted(SEEDER_COGNITO_ACTIONS)
-    assert seeding[0]["Resource"] == {
-        "Fn::Join": [
-            "",
-            [
-                "arn:",
-                {"Ref": "AWS::Partition"},
-                f":cognito-idp:us-east-1:{NONPROD}:userpool/*",
-            ],
-        ]
+    assert seeding[0]["Resource"] == [
+        {
+            "Fn::Join": [
+                "",
+                [
+                    "arn:",
+                    {"Ref": "AWS::Partition"},
+                    f":cognito-idp:us-east-1:{NONPROD}:userpool/{pool}",
+                ],
+            ]
+        }
+        for pool in pools
+    ]
+    function = next(
+        r["Properties"]
+        for r in resources.values()
+        if r["Type"] == "AWS::Lambda::Function"
+        and r["Properties"]["FunctionName"] == SEEDER_FUNCTION_NAME
+    )
+    assert function["Environment"]["Variables"] == {
+        "APPROVED_USER_POOL_IDS": "us-east-1_AbC123,us-east-1_Zz9"
     }
+
+
+@pytest.mark.parametrize(
+    "pools",
+    [
+        ("us-east-1_*",),
+        ("us-east-1_",),
+        ("us-west-2_AbC123",),
+        ("us-east-1_AbC123/../x",),
+        ("",),
+        (None,),
+        "us-east-1_AbC123",
+        None,
+    ],
+)
+def test_synth_rejects_anything_but_exact_pool_ids(pools: Any) -> None:
+    with pytest.raises(ValueError, match="user pool ID"):
+        build(approved_user_pool_ids=pools)
 
 
 def test_templates_reference_only_the_nonprod_account() -> None:

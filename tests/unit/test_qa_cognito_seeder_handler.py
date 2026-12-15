@@ -73,6 +73,7 @@ class FakeCognito:
 def cognito(monkeypatch: pytest.MonkeyPatch) -> FakeCognito:
     fake = FakeCognito()
     monkeypatch.setattr(handler, "_cognito", fake)
+    monkeypatch.setenv("APPROVED_USER_POOL_IDS", f"{POOL}, us-east-1_Other9")
     return fake
 
 
@@ -213,3 +214,26 @@ def test_set_password_and_delete_for_a_qa_user(cognito: FakeCognito) -> None:
 def test_missing_user_is_reported_by_error_code(cognito: FakeCognito) -> None:
     out = invoke(action="delete", user_pool_id=POOL, email=EMAIL)
     assert out == {"ok": False, "action": "delete", "error": "UserNotFoundException"}
+
+
+@pytest.mark.parametrize("configured", [None, "", " , ", "us-east-1_Other9"])
+@pytest.mark.parametrize("action", ["create", "set_password", "delete"])
+def test_pools_are_refused_unless_explicitly_approved(
+    cognito: FakeCognito,
+    monkeypatch: pytest.MonkeyPatch,
+    configured: str | None,
+    action: str,
+) -> None:
+    if configured is None:
+        monkeypatch.delenv("APPROVED_USER_POOL_IDS", raising=False)
+    else:
+        monkeypatch.setenv("APPROVED_USER_POOL_IDS", configured)
+    cognito.users[EMAIL] = EMAIL
+    out = invoke(action=action, user_pool_id=POOL, email=EMAIL, password=SECRET)
+    assert out == {
+        "ok": False,
+        "action": action,
+        "error": "refused",
+        "reason": "user_pool_id is not an approved QA user pool",
+    }
+    assert cognito.calls == []

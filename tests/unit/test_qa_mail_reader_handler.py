@@ -3,6 +3,7 @@
 import importlib.util
 import io
 import json
+import time
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -41,6 +42,8 @@ class FakeS3:
         self.objects = objects
         self.tags: dict[str, list[dict[str, str]]] = {}
         self.requested: list[str] = []
+        self.ranges: list[str] = []
+        self.honor_range = True
 
     def get_paginator(self, _name: str) -> Any:
         fake = self
@@ -59,10 +62,25 @@ class FakeS3:
 
     def get_object(self, Bucket: str, Key: str, Range: str = "") -> Any:  # noqa: N803
         self.requested.append(Key)
+        self.ranges.append(Range)
         if Key not in self.objects:
             raise self.exceptions.NoSuchKey()
         body, modified = self.objects[Key]
-        return {"Body": io.BytesIO(body), "LastModified": modified}
+        if not (Range and self.honor_range):
+            return {
+                "Body": io.BytesIO(body),
+                "ContentLength": len(body),
+                "LastModified": modified,
+            }
+        # Like S3: a range past the end returns what exists, with the total size.
+        start, end = (int(n) for n in Range.removeprefix("bytes=").split("-"))
+        part = body[start : end + 1]
+        return {
+            "Body": io.BytesIO(part),
+            "ContentLength": len(part),
+            "ContentRange": f"bytes {start}-{start + len(part) - 1}/{len(body)}",
+            "LastModified": modified,
+        }
 
     def get_object_tagging(self, Bucket: str, Key: str) -> Any:  # noqa: N803
         return {"TagSet": self.tags.get(Key, [])}
@@ -108,6 +126,14 @@ BAD_CHARSET = (
     b"https://nonprod.campps.infiquetra.com/verify?code=abc\r\n"
 )
 
+OVERSIZED = (
+    b"From: CAMPPS <no-reply@example.com>\r\n"
+    b"To: qa-hermes-sinmara-r1@qa.infiquetra.com\r\n"
+    b"Subject: Big\r\n"
+    b"Content-Type: text/plain; charset=utf-8\r\n\r\n"
+    b"Your code is 246810\r\n" + b"A" * 7_000_000 + b"\r\n"
+)
+
 NO_TEXT_PART = (
     b"From: CAMPPS <no-reply@example.com>\r\n"
     b"To: qa-hermes-lodurr-r1@qa.infiquetra.com\r\n"
@@ -128,6 +154,7 @@ def fake(monkeypatch: pytest.MonkeyPatch) -> FakeS3:
             "inbound/htmlcode": (HTML_ONLY_CODE, now - timedelta(minutes=1)),
             "inbound/badcharset": (BAD_CHARSET, now - timedelta(minutes=1)),
             "inbound/notext": (NO_TEXT_PART, now - timedelta(minutes=1)),
+            "inbound/oversized": (OVERSIZED, now - timedelta(minutes=1)),
             "other/secret": (RAW, now),
         }
     )
@@ -169,6 +196,8 @@ def test_get_parses_body_links_and_marks_read(fake: FakeS3) -> None:
     assert body["otp_codes"] == []
     assert body["extraction"] == "mime"
     assert body["parse_error"] is None
+    assert body["untrusted_content"] is True
+    assert body["truncated"] is False and body["size"] == len(RAW)
     assert body["read"] is True
     assert fake.tags["inbound/new1"] == [{"Key": "qa-read", "Value": "true"}]
 
@@ -254,3 +283,104 @@ def test_otp_extraction_cases(
     text: str | None, html: str | None, expected: list[str]
 ) -> None:
     assert handler.extract_otp_codes(text, html) == expected
+
+
+LAMBDA_RESPONSE_LIMIT = 6 * 1024 * 1024
+
+
+def test_oversized_mail_is_read_only_up_to_the_cap(fake: FakeS3) -> None:
+    out = handler.handler(
+        {"queryStringParameters": {"action": "get", "id": "oversized"}}, None
+    )
+    assert out["statusCode"] == 200
+    assert len(json.dumps(out)) < LAMBDA_RESPONSE_LIMIT
+    body = json.loads(out["body"])
+    get_ranges = [
+        r
+        for k, r in zip(fake.requested, fake.ranges, strict=True)
+        if k == "inbound/oversized"
+    ]
+    assert get_ranges == [f"bytes=0-{handler.MAX_MESSAGE_BYTES - 1}"]
+    assert body["size"] == len(OVERSIZED) > 6_000_000
+    assert body["truncated"] is True
+    assert len(body["text"]) <= handler.MAX_BODY_CHARS
+    assert body["otp_codes"] == ["246810"]
+
+
+def test_read_stays_bounded_if_the_range_is_ignored(
+    fake: FakeS3, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fake.honor_range = False
+    parsed_sizes: list[int] = []
+    real_parse = handler.parse_message
+
+    def spy(raw: bytes) -> Any:
+        parsed_sizes.append(len(raw))
+        return real_parse(raw)
+
+    monkeypatch.setattr(handler, "parse_message", spy)
+    out = handler.handler(
+        {"queryStringParameters": {"action": "get", "id": "oversized"}}, None
+    )
+    assert out["statusCode"] == 200
+    assert len(json.dumps(out)) < LAMBDA_RESPONSE_LIMIT
+    assert parsed_sizes == [handler.MAX_MESSAGE_BYTES]
+    body = json.loads(out["body"])
+    assert body["size"] == len(OVERSIZED) and body["truncated"] is True
+
+
+def test_oversized_result_is_trimmed_then_refused(
+    fake: FakeS3, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(handler, "MAX_RESPONSE_BYTES", 20_000)
+    out = handler.handler(
+        {"queryStringParameters": {"action": "get", "id": "oversized"}}, None
+    )
+    body = json.loads(out["body"])
+    assert out["statusCode"] == 200 and len(out["body"]) <= 20_000
+    assert body["trimmed"] is True
+    assert body["text"] is None and body["html"] is None and body["headers"] == {}
+    assert body["otp_codes"] == ["246810"]
+
+    monkeypatch.setattr(handler, "MAX_RESPONSE_BYTES", 300)
+    status, body = call(action="get", id="oversized")
+    assert status == 413
+    assert body == {"error": "response too large", "limit_bytes": 300}
+
+
+ADVERSARIAL = 200_000
+
+
+@pytest.mark.parametrize(
+    ("text", "html"),
+    [
+        ("\n" * ADVERSARIAL, None),
+        (" \n" * ADVERSARIAL, None),
+        (None, "<" * ADVERSARIAL),
+        (None, "<a" * ADVERSARIAL),
+        ("code " * ADVERSARIAL, None),
+        ("https://" * ADVERSARIAL, None),
+        ("".join(f"http://a/{i} " for i in range(ADVERSARIAL // 4)), None),
+        ("1234\n" * ADVERSARIAL, "<td>1234</td>" * (ADVERSARIAL // 10)),
+    ],
+)
+def test_extraction_is_linear_and_bounded_on_adversarial_input(
+    text: str | None, html: str | None
+) -> None:
+    # A quadratic scan of 200,000 characters takes minutes; linear takes ms.
+    started = time.perf_counter()
+    links = handler.extract_links(text, html)
+    codes = handler.extract_otp_codes(text, html)
+    magic = handler.extract_magic_links(links)
+    assert time.perf_counter() - started < 2.0
+    assert len(links) <= handler.MAX_LINKS
+    assert all(len(link) <= handler.MAX_LINK_CHARS for link in links)
+    assert len(codes) <= handler.MAX_CODES
+    assert len(magic) <= len(links)
+
+
+def test_links_stop_at_control_characters() -> None:
+    links = handler.extract_links(
+        "see https://a.example/x\x00evil and https://b.example/y\x1b"
+    )
+    assert links == ["https://a.example/x", "https://b.example/y"]

@@ -10,14 +10,17 @@ Invoked directly (``lambda:InvokeFunction``) by HermodQaCognitoSeederRole with:
 This function is the enforcement point for the ``*@qa.infiquetra.com`` rule:
 the Cognito admin actions accept only resource-tag IAM condition keys, so no
 IAM policy can limit them to one email domain. Every request is refused unless
-the email is at qa.infiquetra.com, and set_password and delete also re-check
-the stored ``email`` attribute before acting. Passwords are passed through to
+the email is at qa.infiquetra.com and the user pool is listed in
+``APPROVED_USER_POOL_IDS`` (set from the stack; empty means every pool is
+refused). set_password and delete also re-check the stored ``email``
+attribute before acting. Passwords are passed through to
 Cognito only: never logged, never returned. Errors return the Cognito error
 code, not its message.
 """
 
 from __future__ import annotations
 
+import os
 import re
 from typing import Any
 
@@ -51,10 +54,18 @@ def qa_email(value: Any) -> str:
     return email
 
 
+def approved_pools() -> set[str]:
+    """Pools the stack approved; read per call so an empty list refuses all."""
+    raw = os.environ.get("APPROVED_USER_POOL_IDS", "")
+    return {p for p in (part.strip() for part in raw.split(",")) if p}
+
+
 def user_pool_id(value: Any) -> str:
     pool = str(value or "").strip()
     if not USER_POOL_ID_RE.fullmatch(pool):
         raise RefusedError("user_pool_id must be a us-east-1 user pool ID")
+    if pool not in approved_pools():
+        raise RefusedError("user_pool_id is not an approved QA user pool")
     return pool
 
 

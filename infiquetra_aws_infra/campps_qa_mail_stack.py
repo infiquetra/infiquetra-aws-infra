@@ -33,6 +33,8 @@ SES_INBOUND_MX = f"inbound-smtp.{QA_MAIL_REGION}.amazonaws.com"
 
 # Arrival signal: SES saves the message to S3, then publishes a notification
 # (headers and object key, never the body) to this topic, which feeds the queue.
+# The headers include the subject, which can carry a verification code, so the
+# topic and queue are sensitive: encrypted queue, TLS only, one-day retention.
 QA_MAIL_EVENTS_NAME = "campps-qa-mail-events"
 QA_MAIL_EVENTS_DLQ_NAME = f"{QA_MAIL_EVENTS_NAME}-dlq"
 QA_MAIL_EVENTS_WAIT_SECONDS = 20
@@ -163,7 +165,8 @@ class CamppsQaMailStack(Stack):
 
         The topic is not KMS-encrypted: SES cannot publish to a topic that uses
         the AWS managed SNS key, and a customer managed key adds a fixed monthly
-        cost. Notifications carry headers and the object key, never the body.
+        cost. Notifications carry headers and the object key, never the body,
+        but the subject header can itself contain a verification code.
         """
 
         topic = sns.Topic(

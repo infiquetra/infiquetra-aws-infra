@@ -9,12 +9,18 @@ CN and OU of the QA host certificates:
 * HermodQaNonprodVerifierRole: the CAMPPSQAReadOnly view, plus consuming the
   campps-qa-mail-events queue and writing (never deleting) QA evidence.
 * HermodQaCognitoSeederRole: may only invoke hermod-qa-cognito-seeder, which
-  refuses any user outside qa.infiquetra.com. IAM cannot express that rule:
-  the Cognito admin actions support only resource-tag condition keys.
+  refuses any user outside qa.infiquetra.com and any user pool not in
+  APPROVED_COGNITO_USER_POOL_IDS. IAM cannot express the domain rule: the
+  Cognito admin actions support only resource-tag condition keys. The list is
+  empty (the nonprod Cognito test pools were retired on 2026-11-29), so the
+  seeder can change nothing until a reviewed change names a pool.
 
 The stack also owns the QA evidence vault, infiquetra-qa-artifacts-477152411873.
+Its bucket policy requires ``If-None-Match: *`` on every object-creating write,
+so an existing object cannot be overwritten.
 """
 
+import re
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
@@ -71,6 +77,9 @@ QA_ARTIFACTS_NONCURRENT_DAYS = 7
 ROLES_ANYWHERE_PRINCIPAL = "rolesanywhere.amazonaws.com"
 SUBJECT_CN_KEY = "aws:PrincipalTag/x509Subject/CN"
 SUBJECT_OU_KEY = "aws:PrincipalTag/x509Subject/OU"
+# Default deny: no pool is approved. Add a pool ID here in a reviewed change.
+APPROVED_COGNITO_USER_POOL_IDS: tuple[str, ...] = ()
+USER_POOL_ID_RE = re.compile(r"us-east-1_[0-9A-Za-z]{1,55}")
 SEEDER_COGNITO_ACTIONS = (
     "cognito-idp:AdminCreateUser",
     "cognito-idp:AdminSetUserPassword",
@@ -148,12 +157,18 @@ VERIFIER_DENIED_DATA_ACTIONS = [
 def validate_subject_conditions(cns: Sequence[str], ou: str) -> tuple[list[str], str]:
     """Refuse a trust policy that any certificate from the CA could satisfy."""
 
-    if isinstance(cns, str):
+    if isinstance(cns, str) or not isinstance(cns, Sequence):
         raise ValueError("allowed subject CNs must be a sequence of names")
-    names = [str(cn).strip() for cn in cns]
+    # Reject None and other non-strings before any conversion: str(None) is
+    # "None", which would pass as a CN.
+    if not all(isinstance(cn, str) for cn in cns):
+        raise ValueError("every X.509 CN must be a string")
+    if not isinstance(ou, str):
+        raise ValueError("the X.509 OU must be a string")
+    names = [cn.strip() for cn in cns]
     if not names or any(not cn for cn in names):
         raise ValueError("Roles Anywhere trust needs at least one non-empty X.509 CN")
-    unit = str(ou).strip()
+    unit = ou.strip()
     if not unit:
         raise ValueError("Roles Anywhere trust needs a non-empty X.509 OU")
     for value in [*names, unit]:
@@ -162,7 +177,20 @@ def validate_subject_conditions(cns: Sequence[str], ou: str) -> tuple[list[str],
     return names, unit
 
 
+def validate_user_pool_ids(pool_ids: Sequence[str]) -> list[str]:
+    """Exact us-east-1 user pool IDs only; an empty list approves nothing."""
+
+    if isinstance(pool_ids, str) or not isinstance(pool_ids, Sequence):
+        raise ValueError("approved user pool IDs must be a sequence of IDs")
+    for pool in pool_ids:
+        if not isinstance(pool, str) or not USER_POOL_ID_RE.fullmatch(pool):
+            raise ValueError(f"not an exact us-east-1 user pool ID: {pool!r}")
+    return list(dict.fromkeys(pool_ids))
+
+
 def validate_session_duration(seconds: int) -> int:
+    if isinstance(seconds, bool) or not isinstance(seconds, int):
+        raise ValueError(f"session duration must be whole seconds, got {seconds!r}")
     if not MIN_SESSION_DURATION_SECONDS <= seconds <= MAX_SESSION_DURATION_SECONDS:
         raise ValueError(
             f"Roles Anywhere session must be {MIN_SESSION_DURATION_SECONDS}-"
@@ -182,12 +210,14 @@ class HermodQaNonprodStack(Stack):
         allowed_subject_cns: Sequence[str] = ALLOWED_SUBJECT_CNS,
         allowed_subject_ou: str = ALLOWED_SUBJECT_OU,
         session_duration_seconds: int = SESSION_DURATION_SECONDS,
+        approved_user_pool_ids: Sequence[str] = APPROVED_COGNITO_USER_POOL_IDS,
         **kwargs: Any,
     ) -> None:
         super().__init__(scope, construct_id, **kwargs)
         require_qa_nonprod_env(self)
         cns, ou = validate_subject_conditions(allowed_subject_cns, allowed_subject_ou)
         duration = validate_session_duration(session_duration_seconds)
+        self.approved_user_pool_ids = validate_user_pool_ids(approved_user_pool_ids)
 
         certificate_bundle = CfnParameter(
             self,
@@ -274,9 +304,18 @@ class HermodQaNonprodStack(Stack):
         return role
 
     def _create_artifacts_bucket(self) -> s3.Bucket:
-        """Evidence vault: private, TLS-only, versioned, expires after 30 days."""
+        """Evidence vault: private, TLS-only, write-once, expires after 30 days.
 
-        return s3.Bucket(
+        Every object-creating write (PutObject, CompleteMultipartUpload) must
+        send ``If-None-Match: *``, which S3 rejects with 412 when a current
+        version exists. CreateMultipartUpload and UploadPart cannot carry the
+        header, so ``s3:ObjectCreationOperation`` exempts them (the pattern in
+        "Enforce conditional writes on Amazon S3 buckets"). Copies into the
+        bucket are refused. Uploads such as ``aws s3 cp`` that omit the header
+        get 403 Access Denied.
+        """
+
+        bucket = s3.Bucket(
             self,
             "QaArtifactsBucket",
             bucket_name=QA_ARTIFACTS_BUCKET_NAME,
@@ -298,6 +337,20 @@ class HermodQaNonprodStack(Stack):
                 )
             ],
         )
+        bucket.add_to_resource_policy(
+            iam.PolicyStatement(
+                sid="DenyOverwritingQaEvidence",
+                effect=iam.Effect.DENY,
+                principals=[iam.AnyPrincipal()],
+                actions=["s3:PutObject"],
+                resources=[bucket.arn_for_objects("*")],
+                conditions={
+                    "Null": {"s3:if-none-match": "true"},
+                    "Bool": {"s3:ObjectCreationOperation": "true"},
+                },
+            )
+        )
+        return bucket
 
     def _create_seeder(self) -> lambda_.Function:
         role = iam.Role(
@@ -306,13 +359,17 @@ class HermodQaNonprodStack(Stack):
             assumed_by=iam.ServicePrincipal("lambda.amazonaws.com"),
             description="QA Cognito seeder: qa.infiquetra.com test users only",
         )
-        role.add_to_policy(
-            iam.PolicyStatement(
-                sid="SeedNonprodQaUsers",
-                actions=list(SEEDER_COGNITO_ACTIONS),
-                resources=[self._arn("cognito-idp", "userpool/*")],
+        pools = self.approved_user_pool_ids
+        if pools:
+            role.add_to_policy(
+                iam.PolicyStatement(
+                    sid="SeedApprovedQaUserPools",
+                    actions=list(SEEDER_COGNITO_ACTIONS),
+                    resources=[
+                        self._arn("cognito-idp", f"userpool/{p}") for p in pools
+                    ],
+                )
             )
-        )
         log_group = logs.LogGroup(
             self,
             "CognitoSeederLogs",
@@ -337,6 +394,8 @@ class HermodQaNonprodStack(Stack):
             timeout=Duration.seconds(30),
             memory_size=256,
             log_group=log_group,
+            # The handler refuses any pool not listed here, as IAM does.
+            environment={"APPROVED_USER_POOL_IDS": ",".join(pools)},
         )
 
     def _create_verifier_role(self, conditions: Any) -> iam.Role:
@@ -444,7 +503,8 @@ class HermodQaNonprodStack(Stack):
                 ["s3:PutObject*"],
                 not_resources=[artifacts.arn_for_objects("*")],
             ),
-            # Evidence is write-once for agents; only the lifecycle rule expires it.
+            # Agents cannot delete evidence; only the lifecycle rule expires it. The
+            # bucket policy stops overwrites (see _create_artifacts_bucket).
             _deny(
                 "DenyS3DeletesAndBucketChanges",
                 [
