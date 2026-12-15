@@ -706,6 +706,6 @@ def test_exact_ci_filter_retains_mixed_foundation_deployment() -> None:
         "infiquetra_aws_infra/organization_stack.py",
         "infiquetra_aws_infra/sso_stack.py",
         "pyproject.toml",
-        "infiquetra_aws_infra/lambda_src/qa_mail_reader/handler.py",
+        "cdk.json",
     ):
         assert selected(CI_PATHS | {path}, ignored)
