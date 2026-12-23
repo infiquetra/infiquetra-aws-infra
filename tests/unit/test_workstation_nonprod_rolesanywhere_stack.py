@@ -15,7 +15,7 @@ import subprocess
 import sys
 import time
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from fnmatch import fnmatchcase
 from pathlib import Path
 from typing import Any
@@ -41,6 +41,7 @@ from infiquetra_aws_infra.workstation_nonprod_rolesanywhere_stack import (
     FORBIDDEN_ACCOUNT_IDS,
     GUARDRAIL_TAG_KEY,
     LEASE_TABLE_NAME,
+    NonprodTarget,
     WorkstationNonprodRolesAnywhereStack,
 )
 from tools import nonprod_deploy_lease as lease_tool
@@ -52,6 +53,16 @@ CALIBER = "111122223333"
 STAGING, PRODUCTION, MANAGEMENT = "050922968859", "431643435299", "645166163764"
 CAMPPS_STACK = "CamppsNonprodWorkstationRolesAnywhereStack"
 CALIBER_STACK = "CaliberNonprodWorkstationRolesAnywhereStack"
+# Every CAMPPS stack inside an approved family that no workstation may change.
+CAMPPS_PROTECTED = (
+    CAMPPS_STACK,
+    "CamppsNonProdDeployRolesStack",
+    "CamppsQaMailStack",
+    "campps-platform-nonprod-iam-baseline",
+    "campps-platform-nonprod-codeartifact",
+    "campps-platform-nonprod-observability",
+    "campps-platform-nonprod-api-gateway-account",
+)
 ACCOUNT_ENV = {
     "CALIBER_NONPROD_ACCOUNT_ID": CALIBER,
     "EXPECTED_CALIBER_NONPROD_ACCOUNT_ID": CALIBER,
@@ -74,8 +85,18 @@ STANDALONE_PATHS = {
     "infiquetra_aws_infra/workstation_nonprod_rolesanywhere_stack.py",
     "tools/nonprod_deploy_lease.py",
     "tests/unit/test_workstation_nonprod_rolesanywhere_stack.py",
+    "tests/unit/test_nonprod_deploy_lease.py",
 }
 CHANGED_PATHS = STANDALONE_PATHS | {".github/workflows/deploy-infrastructure.yml"}
+# Exactly the files that pull request 205 changes.
+PR205_CHANGED_PATHS = {
+    "infiquetra_aws_infra/workstation_nonprod_rolesanywhere_stack.py",
+    "tools/nonprod_deploy_lease.py",
+    ".github/workflows/deploy-infrastructure.yml",
+    "tests/unit/test_workstation_nonprod_rolesanywhere_stack.py",
+    "tests/unit/test_nonprod_deploy_lease.py",
+    "docs/engineering-journal/LEARNINGS.md",
+}
 
 
 @pytest.fixture(autouse=True)
@@ -951,16 +972,23 @@ def _check_protected_stacks(stack: Synthesized, names: Sequence[str]) -> None:
     exec_role = stack.output("WorkstationNonprodCfnExecRoleArn")
     for name in names:
         resource = _arn(stack, "cloudformation", f"stack/{name}/0a1b")
-        for operation in ("UpdateStack", "DeleteStack", "CreateStack"):
+        for operation in (
+            "UpdateStack",
+            "DeleteStack",
+            "CreateStack",
+            "ContinueUpdateRollback",
+            "TagResource",
+        ):
             assert (
                 deploy.decision(
                     f"cloudformation:{operation}",
                     resource,
                     cloudformation__RoleArn=exec_role,
+                    cloudformation__CreateAction="UpdateStack",
                 )
                 == "explicit deny"
-            )
-        assert deploy.allows("cloudformation:DescribeStacks", resource)
+            ), (name, operation)
+        assert deploy.allows("cloudformation:DescribeStacks", resource), name
 
 
 def _check_role_passing(stack: Synthesized) -> None:
@@ -1300,7 +1328,37 @@ def _check_identity_and_audit_denies(stack: Synthesized) -> None:
                 )
 
 
-def _check_read_role(stack: Synthesized, repository: str) -> None:
+def _codeartifact_requests(stack: Synthesized) -> list[tuple[str, str]]:
+    """Domain, repository and package requests, for either repository name."""
+
+    requests = [
+        (
+            "codeartifact:GetAuthorizationToken",
+            _arn(stack, "codeartifact", "domain/infiquetra"),
+        ),
+        ("codeartifact:CreateDomain", "*"),
+    ]
+    for name in ("caliber", "campps"):
+        repository = _arn(stack, "codeartifact", f"repository/infiquetra/{name}")
+        package = _arn(stack, "codeartifact", f"package/infiquetra/{name}/pypi//x")
+        requests += [
+            ("codeartifact:GetRepositoryEndpoint", repository),
+            ("codeartifact:ReadFromRepository", repository),
+            ("codeartifact:PublishPackageVersion", package),
+        ]
+    return requests
+
+
+def _check_no_codeartifact(stack: Synthesized) -> None:
+    read = stack.principal(READ_ROLE)
+    assert not read.allows(
+        "sts:GetServiceBearerToken", sts__AWSServiceName="codeartifact.amazonaws.com"
+    )
+    for action, resource in _codeartifact_requests(stack):
+        assert read.decision(action, resource) == "explicit deny", (action, resource)
+
+
+def _check_codeartifact_read(stack: Synthesized, repository: str) -> None:
     read = stack.principal(READ_ROLE)
     domain = _arn(stack, "codeartifact", "domain/infiquetra")
     # 1. domain authorization, 2. bearer token, 3. repository reads
@@ -1335,6 +1393,14 @@ def _check_read_role(stack: Synthesized, repository: str) -> None:
         _arn(stack, "codeartifact", f"package/infiquetra/{repository}/pypi//x"),
     )
 
+
+def _check_read_role(stack: Synthesized, repository: str | None) -> None:
+    if repository is None:
+        _check_no_codeartifact(stack)
+    else:
+        _check_codeartifact_read(stack, repository)
+
+    read = stack.principal(READ_ROLE)
     family, path = _names(stack)
     target = _arn(stack, "cloudformation", f"stack/{family}/0a1b")
     exec_role = stack.output("WorkstationNonprodCfnExecRoleArn")
@@ -1610,7 +1676,7 @@ def _check_direct_workload(stack: Synthesized, directory: Path) -> None:
 def test_effective_deploy_cfn_role_arn_read_codeartifact_and_verifier_policies(
     run: IsolatedRun, tmp_path: Path
 ) -> None:
-    for name, repository in ((CAMPPS_STACK, "campps"), (CALIBER_STACK, "caliber")):
+    for name, repository in ((CAMPPS_STACK, "campps"), (CALIBER_STACK, None)):
         stack = run.stacks[name]
         _check_direct_stack_operations(stack)
         _check_role_passing(stack)
@@ -1623,7 +1689,7 @@ def test_effective_deploy_cfn_role_arn_read_codeartifact_and_verifier_policies(
         _check_identity_and_audit_denies(stack)
         _check_read_role(stack, repository)
         _check_set_operators(stack)
-        directory = tmp_path / repository
+        directory = tmp_path / stack.account
         directory.mkdir()
         _check_direct_workload(stack, directory)
     _check_qa_verifier(run.stacks[CALIBER_STACK])
@@ -1632,11 +1698,195 @@ def test_effective_deploy_cfn_role_arn_read_codeartifact_and_verifier_policies(
 def test_identity_stacks_inside_an_approved_family_are_protected(
     run: IsolatedRun,
 ) -> None:
-    _check_protected_stacks(
-        run.stacks[CAMPPS_STACK],
-        [CAMPPS_STACK, "CamppsNonProdDeployRolesStack", "CamppsQaMailStack"],
-    )
+    _check_protected_stacks(run.stacks[CAMPPS_STACK], CAMPPS_PROTECTED)
     _check_protected_stacks(run.stacks[CALIBER_STACK], [CALIBER_STACK])
+
+
+@pytest.mark.parametrize(
+    ("stack_name", "name"),
+    [
+        (CAMPPS_STACK, "campps-registration-nonprod"),
+        (CAMPPS_STACK, "campps-platform-nonprod-event-bus"),
+        (CAMPPS_STACK, "campps-platform-nonprod-api"),
+        # A region inside a stack name does not change where the stack lives.
+        (CALIBER_STACK, "caliber-nonprod-us-east-1"),
+        (CALIBER_STACK, "caliber-nonprod-us-west-2"),
+    ],
+)
+def test_lowercase_stack_families_deploy_only_in_us_east_1(
+    run: IsolatedRun, stack_name: str, name: str
+) -> None:
+    stack = run.stacks[stack_name]
+    deploy = stack.principal(DEPLOY_ROLE)
+    exec_role = stack.output("WorkstationNonprodCfnExecRoleArn")
+    resource = _arn(stack, "cloudformation", f"stack/{name}/0a1b")
+    elsewhere = (
+        resource.replace(f":{REGION}:", ":us-west-2:"),
+        resource.replace(stack.account, PRODUCTION),
+    )
+    for operation in (
+        "CreateStack",
+        "UpdateStack",
+        "DeleteStack",
+        "ContinueUpdateRollback",
+    ):
+        action = f"cloudformation:{operation}"
+        assert deploy.allows(action, resource, cloudformation__RoleArn=exec_role)
+        assert not deploy.allows(action, resource), operation
+        for other in elsewhere:
+            assert not deploy.allows(action, other, cloudformation__RoleArn=exec_role)
+
+    table = _arn(stack, "dynamodb", f"table/{LEASE_TABLE_NAME}")
+    key = f"{stack.account}:{REGION}:{name}"
+    for action in ("GetItem", "PutItem", "UpdateItem", "DeleteItem"):
+        assert deploy.allows(f"dynamodb:{action}", table, dynamodb__LeadingKeys=[key])
+        for other in (
+            f"{stack.account}:us-west-2:{name}",
+            f"{PRODUCTION}:{REGION}:{name}",
+        ):
+            assert not deploy.allows(
+                f"dynamodb:{action}", table, dynamodb__LeadingKeys=[key, other]
+            )
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        "other-stack",
+        "camPPs-bad",
+        "cALIBER-bad",
+        "camppsother",
+        "caliberother",
+        "CDKToolkit",
+        "the other account",
+    ],
+)
+def test_deploy_role_refuses_unrelated_stack_names(
+    either: Synthesized, name: str
+) -> None:
+    if name == "the other account":
+        name = (
+            "caliber-nonprod-us-east-1"
+            if either.account == CAMPPS
+            else "campps-registration-nonprod"
+        )
+    deploy = either.principal(DEPLOY_ROLE)
+    exec_role = either.output("WorkstationNonprodCfnExecRoleArn")
+    resource = _arn(either, "cloudformation", f"stack/{name}/0a1b")
+    for operation in ("CreateStack", "UpdateStack", "DeleteStack"):
+        assert not deploy.allows(
+            f"cloudformation:{operation}", resource, cloudformation__RoleArn=exec_role
+        )
+    table = _arn(either, "dynamodb", f"table/{LEASE_TABLE_NAME}")
+    assert not deploy.allows(
+        "dynamodb:PutItem",
+        table,
+        dynamodb__LeadingKeys=[f"{either.account}:{REGION}:{name}"],
+    )
+
+
+def test_campps_keeps_its_scoped_codeartifact_repository(campps: Synthesized) -> None:
+    assert CAMPPS_NONPROD.codeartifact_repository == "campps"
+    _check_codeartifact_read(campps, "campps")
+
+
+def test_caliber_target_has_no_codeartifact_repository() -> None:
+    assert CALIBER_NONPROD.codeartifact_repository is None
+
+
+@pytest.mark.parametrize("repository", ["", "   ", "\t\n"])
+def test_target_rejects_a_blank_codeartifact_repository(repository: str) -> None:
+    with pytest.raises(ValueError):
+        replace(CALIBER_NONPROD, codeartifact_repository=repository)
+
+
+@pytest.mark.parametrize("repository", [None, "caliber"])
+def test_target_accepts_no_repository_or_a_named_one(repository: str | None) -> None:
+    target: NonprodTarget = replace(CALIBER_NONPROD, codeartifact_repository=repository)
+    assert target.codeartifact_repository == repository
+
+
+def test_caliber_policies_allow_no_codeartifact_access(caliber: Synthesized) -> None:
+    documents = [
+        *(
+            document
+            for role in (READ_ROLE, DEPLOY_ROLE, EXEC_ROLE, QA_ROLE)
+            for document in caliber.policy_documents(role)
+        ),
+        *caliber.managed_policies().values(),
+    ]
+    allowed = [
+        action
+        for document in documents
+        for statement in document["Statement"]
+        if statement["Effect"] == "Allow"
+        for action in _list(statement["Action"])
+        if action.lower().startswith("codeartifact:")
+        or _wildcard(action.lower(), "sts:getservicebearertoken")
+    ]
+    assert allowed == []
+
+
+@pytest.mark.parametrize(
+    "role_name", [READ_ROLE, DEPLOY_ROLE, EXEC_ROLE, "bounded workload role"]
+)
+def test_caliber_explicitly_denies_codeartifact(
+    caliber: Synthesized, role_name: str
+) -> None:
+    if role_name == "bounded workload role":
+        # Allows itself everything, so only the boundary can refuse.
+        principal = caliber.workload_principal()
+    else:
+        # Without any boundary: the role's own policy must carry the deny.
+        role = caliber.principal(role_name)
+        principal = Principal(role.arn, caliber.account, role.identity)
+    for action, resource in _codeartifact_requests(caliber):
+        assert principal.decision(action, resource) == "explicit deny", (
+            action,
+            resource,
+        )
+
+
+def test_caliber_iam_stays_inside_the_workload_path(caliber: Synthesized) -> None:
+    """The root-path caliber-platform-delivery role is out of reach."""
+
+    boundary = _boundary_arn(caliber)
+    (statement,) = [
+        statement
+        for document in caliber.managed_policies().values()
+        for statement in document["Statement"]
+        if statement.get("Sid") == "DenyIamOutsideWorkloadPath"
+    ]
+    principals = [
+        caliber.principal(DEPLOY_ROLE),
+        caliber.principal(EXEC_ROLE),
+        caliber.workload_principal(),
+    ]
+    for name in (
+        "caliber-platform-delivery",
+        "caliber-nonprod-x/Worker",
+        "workstation/caliber-nonprod/Worker",
+    ):
+        resource = _role_arn(caliber, name)
+        for action in (
+            "iam:CreateRole",
+            "iam:DeleteRole",
+            "iam:PutRolePolicy",
+            "iam:AttachRolePolicy",
+            "iam:UpdateAssumeRolePolicy",
+            "iam:PassRole",
+        ):
+            assert decide([statement], action, resource, {}) == "explicit deny"
+            for principal in principals:
+                assert (
+                    principal.decision(
+                        action,
+                        resource,
+                        iam__PermissionsBoundary=boundary,
+                        iam__PassedToService="lambda.amazonaws.com",
+                    )
+                    == "explicit deny"
+                ), (principal.arn, action, resource)
 
 
 def test_deployments_cannot_reach_qa_mail_or_the_seeder(campps: Synthesized) -> None:
@@ -2415,7 +2665,7 @@ def test_pr202a_workflow_isolation_positive_and_mixed_change_controls() -> None:
         assert (ROOT / path).is_file()
     assert not [p for p in ignored if set("*?[]!+") & set(p)]
 
-    assert len(CHANGED_PATHS) == 5
+    assert len(CHANGED_PATHS) == 6
     assert not _selected_by(foundation, CHANGED_PATHS)
     assert not _selected_by(roles, CHANGED_PATHS)
     # No other workflow deploys on push for these paths either.
@@ -2442,6 +2692,12 @@ def test_pr202a_workflow_isolation_positive_and_mixed_change_controls() -> None:
     ):
         assert _selected_by(foundation, CHANGED_PATHS | {managed}), managed
     assert _selected_by(roles, CHANGED_PATHS | {roles["paths"][0]})
+
+    assert len(PR205_CHANGED_PATHS) == 6
+    assert not _selected_by(foundation, PR205_CHANGED_PATHS)
+    assert not _selected_by(roles, PR205_CHANGED_PATHS)
+    assert _selected_by(foundation, PR205_CHANGED_PATHS | {"cdk.json"})
+    assert _selected_by(roles, PR205_CHANGED_PATHS | {"cdk.json"})
 
 
 def test_foundation_app_does_not_import_the_ignored_modules() -> None:

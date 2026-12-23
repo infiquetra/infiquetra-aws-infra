@@ -1,5 +1,32 @@
 # LEARNINGS
 
+## 2026-12-23 — Match IAM stack families to the names CDK apps really emit
+
+**Evidence.** Issue #205. `CAMPPS_NONPROD` and `CALIBER_NONPROD` in the
+[workstation stack](../../infiquetra_aws_infra/workstation_nonprod_rolesanywhere_stack.py)
+approved only `Campps*`, `CAMPPS*` and `Caliber*`, while the CDK apps emit
+lowercase names such as `campps-registration-nonprod` and
+`caliber-nonprod-us-east-1`. The
+[deploy lease tool](../../tools/nonprod_deploy_lease.py) had the same gap. The
+[stack tests](../../tests/unit/test_workstation_nonprod_rolesanywhere_stack.py)
+and [lease tests](../../tests/unit/test_nonprod_deploy_lease.py) cover both.
+
+**Mechanism.** IAM matches stack ARNs with case, so `Campps*` never covers
+`campps-*`. Adding the lowercase family also admits the `campps-platform`
+foundation: the IAM baseline, two stacks with GitHub OIDC roles, and the
+account's API Gateway logging role. Those four stacks joined the explicit deny
+and the lease tool's local refusal. Caliber has no CodeArtifact repository.
+Leaving out the allow statements is not enough there, because a resource policy
+can grant access by itself, so each Caliber workstation role and the permissions
+boundary deny `codeartifact:*`. The new test file is listed in the foundation
+workflow's `paths-ignore`, because one unlisted file in a merge starts a
+management-account deployment.
+
+**Generalizable rule.** Copy stack-name patterns from synthesized names, not
+from class names. When a pattern widens, list the identity stacks it newly
+admits and deny them in the same change. Check the exact file list of a pull
+request against every push-triggered deploy workflow.
+
 ## 2026-12-15 — Grant SES its SNS publish yourself, and check what ignored files export
 
 **Evidence.** In aws-cdk-lib 2.207.0, the `bind()` of `aws_ses_actions.S3`

@@ -42,8 +42,23 @@ TABLE_NAME = "infiquetra-nonprod-deploy-leases"
 REGION = "us-east-1"
 CAMPPS_NONPROD_ACCOUNT_ID = "477152411873"
 FORBIDDEN_ACCOUNT_IDS = ("050922968859", "431643435299", "645166163764")
-CAMPPS_FAMILIES: tuple[str, ...] = ("Campps", "CAMPPS")
-CALIBER_FAMILIES: tuple[str, ...] = ("Caliber",)
+# Families and protected stacks match the NonprodTarget definitions in
+# workstation_nonprod_rolesanywhere_stack.py; tests keep the two equal. The
+# protected lists also name the workstation access stack of each account.
+CAMPPS_FAMILIES: tuple[str, ...] = ("Campps", "CAMPPS", "campps-")
+CALIBER_FAMILIES: tuple[str, ...] = ("Caliber", "caliber-")
+CAMPPS_PROTECTED_STACKS: tuple[str, ...] = (
+    "CamppsNonprodWorkstationRolesAnywhereStack",
+    "CamppsNonProdDeployRolesStack",
+    "CamppsQaMailStack",
+    "campps-platform-nonprod-iam-baseline",
+    "campps-platform-nonprod-codeartifact",
+    "campps-platform-nonprod-observability",
+    "campps-platform-nonprod-api-gateway-account",
+)
+CALIBER_PROTECTED_STACKS: tuple[str, ...] = (
+    "CaliberNonprodWorkstationRolesAnywhereStack",
+)
 STACK_NAME_RE = re.compile(r"[A-Za-z][A-Za-z0-9-]{0,127}")
 
 LEASE_SECONDS = 900
@@ -113,9 +128,9 @@ def resolve_targets(
     if not re.fullmatch(r"[0-9]{12}", account) or account in FORBIDDEN_ACCOUNT_IDS:
         raise TargetError(f"{account!r} is not a nonprod account")
     if account == CAMPPS_NONPROD_ACCOUNT_ID:
-        families = CAMPPS_FAMILIES
+        families, protected = CAMPPS_FAMILIES, CAMPPS_PROTECTED_STACKS
     elif account == expected_caliber:
-        families = CALIBER_FAMILIES
+        families, protected = CALIBER_FAMILIES, CALIBER_PROTECTED_STACKS
     else:
         raise TargetError(
             f"{account} is neither campps-nonprod nor "
@@ -126,6 +141,8 @@ def resolve_targets(
     for stack in stacks:
         if not STACK_NAME_RE.fullmatch(stack) or not stack.startswith(families):
             raise TargetError(f"stack {stack!r} does not belong to account {account}")
+        if stack in protected:
+            raise TargetError(f"stack {stack!r} is deployed by an administrator only")
     # One global order, so two overlapping deployments cannot deadlock.
     return sorted({StackTarget(account, region, stack) for stack in stacks})
 
