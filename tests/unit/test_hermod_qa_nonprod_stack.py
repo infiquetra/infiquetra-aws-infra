@@ -445,6 +445,17 @@ def test_verifier_role_is_read_only_except_mail_events_and_evidence(
     assert "NotResource" in denies["DenyLambdaInvokeExceptQaMailReader"]
 
 
+@pytest.mark.parametrize("role_name", [VERIFIER_ROLE_NAME, SEEDER_ROLE_NAME])
+def test_qa_roles_cannot_delete_or_stop_the_audit_trail(
+    resources: dict[str, Any], role_name: str
+) -> None:
+    deny = _by_sid(_role_statements(resources, role_name))["DenyIdentityChanges"]
+    assert deny["Effect"] == "Deny"
+    assert deny["Resource"] == "*"
+    assert "Condition" not in deny
+    assert {"cloudtrail:DeleteTrail", "cloudtrail:StopLogging"} <= set(deny["Action"])
+
+
 def test_seeder_role_can_only_invoke_the_domain_checking_seeder(
     template: Template, resources: dict[str, Any]
 ) -> None:

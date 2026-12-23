@@ -119,6 +119,68 @@ require a separate operator or administrator session.
 
 The intended migration path is: create or verify the groups, deploy these parameters, test each profile, then remove the direct legacy `AdministratorAccess` assignments. Do not remove the legacy assignments first.
 
+## WorkOS federation for AWS sign-in (not enabled)
+
+The identity source is still the AWS-managed Identity Store. The goal is one
+WorkOS passkey sign-in for AWS access, federated into
+`ssoins-7223f05fc9da6e24`.
+
+**Do not change the identity source until SAML 2.0 and SCIM are both verified.**
+Identity Center takes an external identity provider over SAML 2.0 and takes
+users and groups over SCIM. WorkOS Connect is OAuth/OIDC, not SAML, so it cannot
+be used for this. Whether WorkOS can act as the SAML 2.0 identity provider and
+send SCIM provisioning to Identity Center has not been verified.
+
+`SSOStack` only records public values, each as an optional parameter that
+defaults to empty. An output appears once its value is supplied.
+CloudFormation cannot change the identity source.
+
+| Parameter | Output | Value |
+|---|---|---|
+| `WorkOsSamlIdpIssuerUrl` | `WorkOsSamlIssuer` | SAML identity provider issuer URL |
+| `WorkOsSamlIdpSignInUrl` | `WorkOsSamlSignInUrl` | SAML sign-in URL |
+| `IdentityCenterScimEndpointUrl` | `WorkOsScimTargetEndpoint` | Identity Center SCIM endpoint |
+
+The SCIM access token and the SAML certificate are never stack parameters or
+outputs. The main-branch deploy passes no parameters, so supplying a value takes
+a manual `cdk deploy InfiquetraSSOStack --parameters ...`.
+
+Before a cutover, also confirm that a user provisioned over SCIM matches each
+existing assignment. Assignments refer to Identity Store user and group IDs,
+including the two fixed IDs in `sso_stack.py`, and those IDs can change with the
+identity source. Keep a tested way back into the management account.
+
+`BillingManager` keeps its `PT12H` session. Shortening it to the `1h` to `8h`
+target for role sessions is deferred.
+
+## Home Lab edge: Route 53 through IAM Roles Anywhere
+
+`HomeLabDnsStack` (management account) lets the two DNS services on `redis-bus`
+use one-hour credentials from a step-ca client certificate. Both certificates
+carry OU `homelab-edge`.
+
+| Role | Certificate CN | May change |
+|---|---|---|
+| `HomeLabRoute53DdnsRolesAnywhereRole` | `ddns.redis-bus.infiquetra.com` | UPSERT the `webhooks.infiquetra.com` A record |
+| `HomeLabWebhookCertbotRolesAnywhereRole` | `acme.redis-bus.infiquetra.com` | UPSERT and DELETE the `_acme-challenge.webhooks.infiquetra.com` TXT record |
+
+The IAM users `home-lab-route53-ddns` and `letsencrypt-route53` keep their
+policies until both services have moved.
+
+The main-branch workflow does not deploy this stack. Deploy it by hand, passing
+the public step-ca certificates:
+
+```bash
+uv run python tools/locked_cdk.py deploy InfiquetraHomeLabDnsStack \
+  --parameters PublicHostedZoneId=<infiquetra.com zone ID> \
+  --parameters "TrustAnchorCertificateBundle=$(cat step-ca-root.pem)"
+```
+
+Without the bundle the stack creates no trust anchor, profile or role. Later
+deploys reuse the stored value. Passing an empty value removes those resources.
+The `TrustAnchorArn`, `ProfileArn` and two role ARN outputs are what the hosts
+need.
+
 ## CI/CD identity — GitHub OIDC roles
 
 This is a separate IAM-level identity (not an SSO permission set) used by GitHub Actions to deploy.

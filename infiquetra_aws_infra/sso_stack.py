@@ -27,6 +27,33 @@ OPERATOR_ADMIN_USER_ID = "90676975b4-c8e7f90d-ea45-4f5e-9715-bb483f59c11c"
 ADMINISTRATOR_ACCESS_PERMISSION_SET_ARN = (
     "arn:aws:sso:::permissionSet/ssoins-7223f05fc9da6e24/ps-4908f02414180aa1"
 )
+# An https URL with no user, query or fragment, or empty. The narrow shape keeps
+# a pasted SCIM access token or certificate out of parameters and outputs.
+FEDERATION_URL_PATTERN = (
+    r"^(https://[A-Za-z0-9.-]+(:[0-9]{1,5})?(/[A-Za-z0-9._~/-]*)?)?$"
+)
+# (parameter, output, description). Public federation metadata only.
+WORKOS_FEDERATION_VALUES = (
+    (
+        "WorkOsSamlIdpIssuerUrl",
+        "WorkOsSamlIssuer",
+        "WorkOS SAML 2.0 identity provider issuer (entity ID) URL",
+    ),
+    (
+        "WorkOsSamlIdpSignInUrl",
+        "WorkOsSamlSignInUrl",
+        "WorkOS SAML 2.0 identity provider sign-in URL",
+    ),
+    (
+        "IdentityCenterScimEndpointUrl",
+        "WorkOsScimTargetEndpoint",
+        "Identity Center SCIM endpoint URL for WorkOS provisioning, never the token",
+    ),
+)
+WORKOS_FEDERATION_PREREQUISITE = (
+    "Verify SAML 2.0 sign-in and SCIM provisioning before any identity provider "
+    "cutover. WorkOS Connect is OAuth/OIDC, not SAML."
+)
 
 
 class SSOStack(Stack):
@@ -63,6 +90,8 @@ class SSOStack(Stack):
 
         # Create outputs
         self.create_outputs()
+
+        self.create_workos_federation_readiness()
 
     def create_permission_sets(self) -> None:
         """Create permission sets for role-based access across business units."""
@@ -109,6 +138,8 @@ class SSOStack(Stack):
             name="BillingManager",
             description="Billing and cost management access",
             instance_arn=self.sso_instance_arn,
+            # Longer than the 1h-8h target for role sessions; shortening it is
+            # deferred (DECISIONS.md, 2026-12-22).
             session_duration="PT12H",  # 12 hours
             managed_policies=["arn:aws:iam::aws:policy/job-function/Billing"],
             tags=[
@@ -699,6 +730,51 @@ class SSOStack(Stack):
                 },
             ],
         }
+
+    def create_workos_federation_readiness(self) -> None:
+        """Record the public values needed to federate sign-in to WorkOS.
+
+        CloudFormation cannot change the Identity Center identity source, so
+        nothing here alters how anyone signs in. Every parameter defaults to
+        empty because the main-branch deploy supplies none.
+        """
+
+        CfnOutput(
+            self,
+            "IdentityCenterInstanceArn",
+            value=self.sso_instance_arn,
+            description="Identity Center instance that would trust WorkOS",
+        )
+        CfnOutput(
+            self,
+            "WorkOsFederationPrerequisite",
+            value=WORKOS_FEDERATION_PREREQUISITE,
+            description="Required before changing the identity source",
+        )
+        for parameter_id, output_id, description in WORKOS_FEDERATION_VALUES:
+            parameter = CfnParameter(
+                self,
+                parameter_id,
+                type="String",
+                default="",
+                description=f"Optional. {description}.",
+                allowed_pattern=FEDERATION_URL_PATTERN,
+                constraint_description="must be empty or a plain https URL",
+            )
+            provided = CfnCondition(
+                self,
+                f"{parameter_id}Provided",
+                expression=Fn.condition_not(
+                    Fn.condition_equals(parameter.value_as_string, "")
+                ),
+            )
+            CfnOutput(
+                self,
+                output_id,
+                value=parameter.value_as_string,
+                description=description,
+                condition=provided,
+            )
 
     def create_outputs(self) -> None:
         """Create CloudFormation outputs for permission sets."""

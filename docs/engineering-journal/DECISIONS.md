@@ -35,6 +35,66 @@ the 2026-11-09 change, so it refuses this role until that list is updated.
 **Revisit when.** A scenario calls another AWS API or writes a new key family,
 the test camp changes, or the first live run is denied a call.
 
+## 2026-12-22 — Short-lived Route 53 credentials for the Home Lab edge, and WorkOS federation readiness
+
+Issue #202. Merging changes to `home_lab_dns_stack.py` or `sso_stack.py` starts
+the main-branch foundation deploy against the management account
+(`645166163764`), so this change waits for an operator's approval.
+
+**Decision.**
+
+- *Two edge roles, added beside the IAM users.* `HomeLabDnsStack` gains a
+  `CERTIFICATE_BUNDLE` trust anchor for the Home Lab step-ca, one profile and
+  two one-hour roles. Each role trusts one certificate CN in OU `homelab-edge`
+  and only through this trust anchor. `HomeLabRoute53DdnsRolesAnywhereRole`
+  (`ddns.redis-bus.infiquetra.com`) may UPSERT the `webhooks.infiquetra.com` A
+  record. `HomeLabWebhookCertbotRolesAnywhereRole`
+  (`acme.redis-bus.infiquetra.com`) may UPSERT and DELETE the
+  `_acme-challenge.webhooks.infiquetra.com` TXT record. Neither may touch the
+  legacy `olympus` records. The IAM users, their policies and their keys stay
+  until the hosts have moved.
+- *Absent keys are refused.* A `ForAllValues` condition is true when the
+  request lacks the key, so every such key, in the legacy policies too, now has
+  a `Null: false` beside it.
+- *Optional certificate bundle.* `TrustAnchorCertificateBundle` defaults to
+  empty, and a condition creates the Roles Anywhere resources and outputs only
+  when it is supplied. A deploy without it therefore neither fails on a missing
+  parameter nor creates an empty trust anchor. The main-branch workflow deploys
+  only the Organization and SSO stacks, so an operator deploys this stack and
+  passes the bundle by hand.
+- *Federation readiness is metadata.* `SSOStack` records the WorkOS SAML issuer
+  and sign-in URLs and the Identity Center SCIM endpoint as optional outputs on
+  `ssoins-7223f05fc9da6e24`. The parameters accept only a plain `https` URL, so
+  a SCIM token or certificate cannot be pasted in. Nothing changes how anyone
+  signs in.
+- *Verify before cutover.* AWS Identity Center federates through SAML 2.0 and
+  provisions through SCIM. WorkOS Connect is OAuth/OIDC, not SAML. Before the
+  identity source changes, someone must verify that WorkOS can act as the
+  SAML 2.0 identity provider and provision users and groups to Identity Center
+  over SCIM. Neither is verified today.
+- *12-hour billing session deferred.* `BillingManager` stays at `PT12H`, above
+  the `1h` to `8h` target for role sessions. This change does not alter any
+  permission set.
+- *QA audit trail.* The two team-hermod QA roles now also deny
+  `cloudtrail:DeleteTrail` and `cloudtrail:StopLogging`. That stack deploys by
+  hand to `campps-nonprod`.
+
+**Rejected alternatives.**
+
+- A required certificate parameter, as `HermodQaNonprodStack` uses: it fails
+  any deploy that does not yet have the step-ca root, including one that only
+  tightens the legacy policies.
+- One shared edge role: a certbot compromise could repoint the public A record,
+  and a DDNS compromise could pass DNS-01 and obtain a certificate.
+- Removing the IAM users now: the live DDNS updater and certbot still use their
+  keys.
+- AWS Private CA: a monthly charge for what step-ca already does.
+- Using WorkOS Connect for AWS sign-in: it does not speak SAML.
+
+**Revisit when.** Both services on `redis-bus` run on the roles (then delete the
+IAM users and keys), SAML 2.0 and SCIM are verified or found unavailable, or the
+billing session is reviewed.
+
 ## 2026-12-15 — Give team-hermod unattended nonprod QA access through IAM Roles Anywhere
 
 Issue #200 adds `HermodQaNonprodStack` and extends `CamppsQaMailStack`, both in
