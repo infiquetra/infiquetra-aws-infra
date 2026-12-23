@@ -237,6 +237,8 @@ class NonprodTarget:
     protected_stacks: tuple[str, ...] = ()
     protected_functions: tuple[str, ...] = ()
     protected_queues: tuple[str, ...] = ()
+    protected_topics: tuple[str, ...] = ()
+    protected_log_groups: tuple[str, ...] = ()
     protected_buckets: tuple[str, ...] = ()
     qa_verifier: bool = False
 
@@ -253,6 +255,8 @@ CAMPPS_NONPROD = NonprodTarget(
     protected_stacks=("CamppsNonProdDeployRolesStack", "CamppsQaMailStack"),
     protected_functions=(QA_MAIL_READER_FUNCTION_NAME, SEEDER_FUNCTION_NAME),
     protected_queues=(f"{QA_MAIL_EVENTS_NAME}*",),
+    protected_topics=(QA_MAIL_EVENTS_NAME,),
+    protected_log_groups=(f"/aws/lambda/{QA_MAIL_READER_FUNCTION_NAME}",),
     protected_buckets=(QA_MAIL_BUCKET_NAME,),
 )
 CALIBER_NONPROD = NonprodTarget(
@@ -434,13 +438,32 @@ class WorkstationNonprodRolesAnywhereStack(Stack):
             for suffix in ("", ":*")
         ]
         queues = [self._arn("sqs", name) for name in target.protected_queues]
+        # The suffix covers a topic's subscriptions and a log group's streams.
+        topics = [
+            self._arn("sns", f"{name}{suffix}")
+            for name in target.protected_topics
+            for suffix in ("", ":*")
+        ]
+        log_groups = [
+            self._arn("logs", f"log-group:{name}{suffix}")
+            for name in target.protected_log_groups
+            for suffix in ("", ":*")
+        ]
         buckets = [
             f"arn:{self.partition}:s3:::{name}{suffix}"
             for name in target.protected_buckets
             for suffix in ("", "/*")
         ]
         table = self._arn("dynamodb", f"table/{LEASE_TABLE_NAME}")
-        return [table, f"{table}/*", *functions, *queues, *buckets]
+        return [
+            table,
+            f"{table}/*",
+            *functions,
+            *queues,
+            *topics,
+            *log_groups,
+            *buckets,
+        ]
 
     def _deny_guardrail_tag_changes(self) -> iam.PolicyStatement:
         return _deny(

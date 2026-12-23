@@ -1640,6 +1640,8 @@ def test_identity_stacks_inside_an_approved_family_are_protected(
 
 
 def test_deployments_cannot_reach_qa_mail_or_the_seeder(campps: Synthesized) -> None:
+    topic = "campps-qa-mail-events"
+    log_group = "log-group:/aws/lambda/campps-qa-mail-reader"
     for principal in (campps.principal(EXEC_ROLE), campps.workload_principal()):
         for action, resource in (
             ("lambda:UpdateFunctionCode", "lambda|function:campps-qa-mail-reader"),
@@ -1647,6 +1649,16 @@ def test_deployments_cannot_reach_qa_mail_or_the_seeder(campps: Synthesized) -> 
             ("lambda:InvokeFunction", "lambda|function:hermod-qa-cognito-seeder"),
             ("sqs:ReceiveMessage", "sqs|campps-qa-mail-events"),
             ("sqs:SetQueueAttributes", "sqs|campps-qa-mail-events-dlq"),
+            ("sns:Subscribe", f"sns|{topic}"),
+            ("sns:DeleteTopic", f"sns|{topic}"),
+            ("sns:SetTopicAttributes", f"sns|{topic}"),
+            ("sns:Publish", f"sns|{topic}"),
+            ("sns:Unsubscribe", f"sns|{topic}:example-subscription"),
+            ("logs:DeleteLogGroup", f"logs|{log_group}"),
+            ("logs:DeleteLogGroup", f"logs|{log_group}:*"),
+            ("logs:PutRetentionPolicy", f"logs|{log_group}:*"),
+            ("logs:CreateLogStream", f"logs|{log_group}:log-stream:example"),
+            ("logs:PutLogEvents", f"logs|{log_group}:log-stream:example"),
         ):
             arn = _arn(campps, *resource.split("|"))
             assert principal.decision(action, arn) == "explicit deny", arn
