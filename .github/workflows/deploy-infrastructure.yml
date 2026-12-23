@@ -58,6 +58,10 @@ on:
       - 'tests/unit/test_hermod_qa_nonprod_stack.py'
       - 'tests/unit/test_qa_mail_reader_handler.py'
       - 'tests/unit/test_qa_cognito_seeder_handler.py'
+      - 'app_workstation_nonprod_rolesanywhere.py'
+      - 'infiquetra_aws_infra/workstation_nonprod_rolesanywhere_stack.py'
+      - 'tools/nonprod_deploy_lease.py'
+      - 'tests/unit/test_workstation_nonprod_rolesanywhere_stack.py'
   workflow_dispatch:
     inputs:
       environment:
