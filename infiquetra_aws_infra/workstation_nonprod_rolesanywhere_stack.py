@@ -6,7 +6,7 @@ each role is pinned to the trust anchor and to exact X.509 subject CN and OU
 values:
 
 * WorkstationDevReadRole: stack, log, metric and trace reads, plus package
-  downloads from one CodeArtifact repository.
+  downloads from the account's CodeArtifact repository, if it has one.
 * WorkstationNonprodDeployRole: starts CloudFormation operations on the approved
   stack families, and only when the request names WorkstationNonprodCfnExecRole.
   It holds no change-set actions and cannot assume any role, so neither the CDK
@@ -232,7 +232,8 @@ class NonprodTarget:
     name: str
     stack_families: tuple[str, ...]
     resource_prefixes: tuple[str, ...]
-    codeartifact_repository: str
+    # None denies the account's workstation and workload roles all CodeArtifact.
+    codeartifact_repository: str | None = None
     # Stacks inside an approved family that hold identities or QA mail.
     protected_stacks: tuple[str, ...] = ()
     protected_functions: tuple[str, ...] = ()
@@ -242,6 +243,14 @@ class NonprodTarget:
     protected_buckets: tuple[str, ...] = ()
     qa_verifier: bool = False
 
+    def __post_init__(self) -> None:
+        repository = self.codeartifact_repository
+        if repository is not None and not repository.strip():
+            raise ValueError(
+                "codeartifact_repository must be None or a repository name, "
+                f"got {repository!r}"
+            )
+
     @property
     def workload_path(self) -> str:
         return f"/{self.name}/"
@@ -249,10 +258,19 @@ class NonprodTarget:
 
 CAMPPS_NONPROD = NonprodTarget(
     name="campps-nonprod",
-    stack_families=("Campps*", "CAMPPS*"),
+    stack_families=("Campps*", "CAMPPS*", "campps-*"),
     resource_prefixes=("Campps*", "CAMPPS*", "campps*"),
     codeartifact_repository="campps",
-    protected_stacks=("CamppsNonProdDeployRolesStack", "CamppsQaMailStack"),
+    protected_stacks=(
+        "CamppsNonProdDeployRolesStack",
+        "CamppsQaMailStack",
+        # The campps-platform foundation: the IAM baseline, the two stacks with
+        # GitHub OIDC roles, and the account's API Gateway logging role.
+        "campps-platform-nonprod-iam-baseline",
+        "campps-platform-nonprod-codeartifact",
+        "campps-platform-nonprod-observability",
+        "campps-platform-nonprod-api-gateway-account",
+    ),
     protected_functions=(QA_MAIL_READER_FUNCTION_NAME, SEEDER_FUNCTION_NAME),
     protected_queues=(f"{QA_MAIL_EVENTS_NAME}*",),
     protected_topics=(QA_MAIL_EVENTS_NAME,),
@@ -261,10 +279,10 @@ CAMPPS_NONPROD = NonprodTarget(
 )
 CALIBER_NONPROD = NonprodTarget(
     name="caliber-nonprod",
-    stack_families=("Caliber*",),
+    stack_families=("Caliber*", "caliber-*"),
     resource_prefixes=("Caliber*", "caliber*"),
-    # Proposed repository name, pending confirmation by the Caliber owner.
-    codeartifact_repository="caliber",
+    # Caliber's cost rules ban CodeArtifact resources.
+    codeartifact_repository=None,
     qa_verifier=True,
 )
 
@@ -465,6 +483,13 @@ class WorkstationNonprodRolesAnywhereStack(Stack):
             *buckets,
         ]
 
+    def _deny_codeartifact(self) -> list[iam.PolicyStatement]:
+        """Deny all of CodeArtifact in an account that has no repository."""
+
+        if self.target.codeartifact_repository is not None:
+            return []
+        return [_deny("DenyCodeArtifact", ["codeartifact:*"])]
+
     def _deny_guardrail_tag_changes(self) -> iam.PolicyStatement:
         return _deny(
             "DenyGuardrailTagChanges",
@@ -638,6 +663,7 @@ class WorkstationNonprodRolesAnywhereStack(Stack):
                     },
                 ),
                 self._deny_guardrail_tag_changes(),
+                *self._deny_codeartifact(),
             ],
         )
 
@@ -659,6 +685,7 @@ class WorkstationNonprodRolesAnywhereStack(Stack):
             *self._workload_resource_statements(),
             *self._workload_role_statements(),
             _deny("DenyIdentityAndAuditChanges", IDENTITY_AND_AUDIT_DENIES),
+            *self._deny_codeartifact(),
         ):
             role.add_to_policy(statement)
         return role
@@ -949,30 +976,17 @@ class WorkstationNonprodRolesAnywhereStack(Stack):
         )
         return role
 
-    def _create_read_role(self, cns: Sequence[str]) -> iam.Role:
-        role = self._roles_anywhere_role(
-            "WorkstationDevReadRole",
-            READ_ROLE_NAME,
-            WORKSTATION_ROLE_PATH,
-            "Workstation nonprod inspection and CodeArtifact downloads",
-            cns,
-            READ_SUBJECT_OU,
-        )
+    def _codeartifact_read_statements(self) -> list[iam.PolicyStatement]:
+        """Downloads from the account's one repository, or no access at all."""
+
         repository = self.target.codeartifact_repository
+        if repository is None:
+            return self._deny_codeartifact()
         domain_arn = self._arn("codeartifact", "domain/infiquetra")
         repository_arn = self._arn(
             "codeartifact", f"repository/infiquetra/{repository}"
         )
-        for statement in (
-            iam.PolicyStatement(
-                sid="InspectStacksLogsMetricsAndTraces",
-                actions=[
-                    *STACK_READ_ACTIONS,
-                    "cloudformation:ListStacks",
-                    *OBSERVABILITY_READ_ACTIONS,
-                ],
-                resources=["*"],
-            ),
+        return [
             iam.PolicyStatement(
                 sid="CodeArtifactAuth",
                 actions=["codeartifact:GetAuthorizationToken"],
@@ -1000,6 +1014,33 @@ class WorkstationNonprodRolesAnywhereStack(Stack):
                 ["codeartifact:*"],
                 not_resources=[domain_arn, repository_arn],
             ),
+        ]
+
+    def _create_read_role(self, cns: Sequence[str]) -> iam.Role:
+        downloads = (
+            " and CodeArtifact downloads"
+            if self.target.codeartifact_repository is not None
+            else ""
+        )
+        role = self._roles_anywhere_role(
+            "WorkstationDevReadRole",
+            READ_ROLE_NAME,
+            WORKSTATION_ROLE_PATH,
+            f"Workstation nonprod inspection{downloads}",
+            cns,
+            READ_SUBJECT_OU,
+        )
+        for statement in (
+            iam.PolicyStatement(
+                sid="InspectStacksLogsMetricsAndTraces",
+                actions=[
+                    *STACK_READ_ACTIONS,
+                    "cloudformation:ListStacks",
+                    *OBSERVABILITY_READ_ACTIONS,
+                ],
+                resources=["*"],
+            ),
+            *self._codeartifact_read_statements(),
             _deny("DenyIdentityAndAuditChanges", IDENTITY_AND_AUDIT_DENIES),
             _deny("DenyIam", ["iam:*"]),
             _deny("DenyDeploymentsAndPublishing", READ_ROLE_DENIED_WRITES),
@@ -1127,6 +1168,7 @@ class WorkstationNonprodRolesAnywhereStack(Stack):
                 not_resources=[self.cfn_exec_role_arn, self.workload_role_arns],
             ),
             self._deny_guardrail_tag_changes(),
+            *self._deny_codeartifact(),
         ):
             role.add_to_policy(statement)
         return role

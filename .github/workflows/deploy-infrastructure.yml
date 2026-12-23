@@ -62,6 +62,7 @@ on:
       - 'infiquetra_aws_infra/workstation_nonprod_rolesanywhere_stack.py'
       - 'tools/nonprod_deploy_lease.py'
       - 'tests/unit/test_workstation_nonprod_rolesanywhere_stack.py'
+      - 'tests/unit/test_nonprod_deploy_lease.py'
   workflow_dispatch:
     inputs:
       environment:
