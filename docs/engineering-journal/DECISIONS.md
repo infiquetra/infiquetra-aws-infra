@@ -1,5 +1,40 @@
 # DECISIONS
 
+## 2026-12-24 — Give the payments platform-fee live check its own nonprod GitHub role
+
+**Decision.** Mint `campps-payments-nonprod-gha-live-check` from
+`CamppsDeployRolesStack`, only for the `payments` service in nonprod
+(infiquetra/campps-payments#308). Trust is
+`repo:infiquetra/campps-payments:environment:nonprod-live-tests` with audience
+`sts.amazonaws.com`, and sessions last one hour; the workflow stops at 45
+minutes. Its one policy reads two Stripe test-mode secrets, reads and writes the
+seeded Connect test camp's rows in `campps-payments-nonprod`, queries that
+camp's keys on `GSI2`, uses the table's key through DynamoDB, and reads
+CodeArtifact. `dynamodb:LeadingKeys` limits the rows. `PROCREF#stripe#*` and
+`STRIPE_EVENT#evt_fee_*` cannot name the camp, because Stripe ids and the
+harness's own event ids key those rows.
+
+**Evidence.** The 11 live scenarios ran offline (moto, a fake Stripe) with every
+AWS call checked against the synthesized policy: 1,327 calls, none denied. The
+same run under `campps-payments-nonprod-gha-live-check-policy` failed all 11 at
+the first checkout, on `dynamodb:ConditionCheckItem`. KMS and CodeArtifact were
+not exercised, and the role has not been assumed in AWS.
+
+**Rejected alternatives.** *Reuse the existing live-check policy.* It is attached
+to the deploy role, which trusts `environment:nonprod`, not this workflow's
+environment. It also lacks `ConditionCheckItem`, the `GSI2` query and
+CodeArtifact, and it covers every camp's rows. *Let the deploy role trust
+`nonprod-live-tests`.* That would give a test run deploy permissions. *Grant
+`events:PutEvents`.* The harness records events in memory
+(infiquetra/campps-payments#309).
+
+**Left as is.** The older policy stays on the payments deploy role. The guarded
+apply in `tools/nonprod_deploy_roles_ci.py` accepts only the four resources of
+the 2026-11-09 change, so it refuses this role until that list is updated.
+
+**Revisit when.** A scenario calls another AWS API or writes a new key family,
+the test camp changes, or the first live run is denied a call.
+
 ## 2026-12-15 — Give team-hermod unattended nonprod QA access through IAM Roles Anywhere
 
 Issue #200 adds `HermodQaNonprodStack` and extends `CamppsQaMailStack`, both in

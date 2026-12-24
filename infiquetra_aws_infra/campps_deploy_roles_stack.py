@@ -73,6 +73,20 @@ WEB_APP_LIVE_TEST_SUBJECT = (
 )
 WEB_APP_LIVE_TEST_EXPIRY_SWEEP_FUNCTION = "campps-registration-nonprod-expiry-sweep"
 
+#: Dedicated GitHub Actions role for the campps-payments platform-fee live check
+#: (campps-payments#308). Trust is the ``nonprod-live-tests`` environment, not
+#: the deploy environment. The nonprod stack is the only stack that mints it.
+PAYMENTS_LIVE_CHECK_ROLE_NAME = "campps-payments-nonprod-gha-live-check"
+PAYMENTS_LIVE_CHECK_ROLE_POLICY_NAME = (
+    "campps-payments-nonprod-gha-live-check-role-policy"
+)
+PAYMENTS_LIVE_CHECK_SUBJECT = (
+    "repo:infiquetra/campps-payments:environment:nonprod-live-tests"
+)
+#: The seeded Stripe Connect test camp (``FEE_CAMP_TENANT`` in that repo's
+#: tests/live/connect_support.py). The table grants below name it literally.
+PAYMENTS_LIVE_CHECK_TENANT = "test-tenant-connect"
+
 
 class CamppsDeployRolesStack(Stack):
     """Create per-service GitHub Actions deploy roles in a CAMPPS account."""
@@ -211,6 +225,22 @@ class CamppsDeployRolesStack(Stack):
                     value=live_test_role.role_arn,
                     description=(
                         "Nonprod live-test role ARN for "
+                        f"{service_repository.repository}"
+                    ),
+                )
+
+            payments_live_check_role = self._create_payments_live_check_role(
+                oidc_provider=oidc_provider,
+                service_repository=service_repository,
+                target_environment=target_environment,
+            )
+            if payments_live_check_role is not None:
+                CfnOutput(
+                    self,
+                    "CamppsPaymentsLiveCheckRoleArn",
+                    value=payments_live_check_role.role_arn,
+                    description=(
+                        "Nonprod live-check role ARN for "
                         f"{service_repository.repository}"
                     ),
                 )
@@ -2885,6 +2915,154 @@ class CamppsDeployRolesStack(Stack):
                         )
                     ],
                 ),
+            ],
+        )
+        role.add_managed_policy(policy)
+        return role
+
+    def _create_payments_live_check_role(
+        self,
+        *,
+        oidc_provider: iam.CfnOIDCProvider,
+        service_repository: ServiceRepository,
+        target_environment: DeployEnvironment,
+    ) -> iam.Role | None:
+        """Least-privilege role for the campps-payments platform-fee live check.
+
+        ``platform-fee-live-nonprod.yml`` assumes it from the
+        ``nonprod-live-tests`` GitHub environment and runs the payments handlers
+        in the runner. The grants are the calls that run makes, limited to the
+        seeded Connect test camp's rows. There is no ``events:PutEvents``: the
+        harness records events in memory (campps-payments#308).
+        """
+        if service_repository.name != "payments" or target_environment != "nonprod":
+            return None
+
+        table_name = "campps-payments-nonprod"
+        tenant = PAYMENTS_LIVE_CHECK_TENANT
+
+        def table_arn(resource_name: str = table_name) -> str:
+            return str(
+                self.format_arn(
+                    service="dynamodb",
+                    resource="table",
+                    resource_name=resource_name,
+                    arn_format=ArnFormat.SLASH_RESOURCE_NAME,
+                )
+            )
+
+        def leading_keys(*keys: str) -> dict[str, Any]:
+            return {
+                "ForAllValues:StringLike": {"dynamodb:LeadingKeys": list(keys)},
+                # ForAllValues alone matches a missing multivalue context key.
+                "Null": {"dynamodb:LeadingKeys": "false"},
+            }
+
+        # Processor references are keyed by Stripe id and the Stripe-event
+        # dedup rows by the harness's own ``evt_fee_`` ids, so neither can name
+        # the camp.
+        row_keys = (
+            f"TENANT#{tenant}",
+            f"IDEM#{tenant}#*",
+            "PROCREF#stripe#*",
+            "STRIPE_EVENT#evt_fee_*",
+        )
+
+        role = iam.Role(
+            self,
+            "PaymentsLiveCheckRole",
+            role_name=PAYMENTS_LIVE_CHECK_ROLE_NAME,
+            assumed_by=iam.FederatedPrincipal(
+                federated=oidc_provider.attr_arn,
+                conditions={
+                    "StringEquals": {
+                        f"{GITHUB_OIDC_HOST}:aud": GITHUB_OIDC_AUDIENCE,
+                        f"{GITHUB_OIDC_HOST}:sub": PAYMENTS_LIVE_CHECK_SUBJECT,
+                    }
+                },
+                assume_role_action="sts:AssumeRoleWithWebIdentity",
+            ),
+            max_session_duration=Duration.hours(1),
+            description=(
+                "Stripe test secrets and test-camp rows for the campps-payments "
+                "nonprod platform-fee live check"
+            ),
+        )
+        policy = iam.ManagedPolicy(
+            self,
+            "PaymentsLiveCheckRolePolicy",
+            managed_policy_name=PAYMENTS_LIVE_CHECK_ROLE_POLICY_NAME,
+            description="Grants for the campps-payments nonprod platform-fee check",
+            statements=[
+                iam.PolicyStatement(
+                    sid="LiveCheckStripeTestSecretRead",
+                    actions=["secretsmanager:GetSecretValue"],
+                    resources=[
+                        self.format_arn(
+                            service="secretsmanager",
+                            resource="secret",
+                            resource_name=f"campps/payments/nonprod/stripe/{name}-??????",
+                            arn_format=ArnFormat.COLON_RESOURCE_NAME,
+                        )
+                        for name in (
+                            "restricted-key",
+                            "connect-webhook-signing-secret",
+                        )
+                    ],
+                ),
+                iam.PolicyStatement(
+                    sid="LiveCheckTestCampRead",
+                    actions=["dynamodb:GetItem", "dynamodb:Query"],
+                    resources=[table_arn()],
+                    conditions=leading_keys(*row_keys, "CONNECTACCT#acct_*"),
+                ),
+                # TransactWriteItems is authorized by the item actions it
+                # contains. Every checkout handoff carries condition checks.
+                iam.PolicyStatement(
+                    sid="LiveCheckTestCampWrite",
+                    actions=[
+                        "dynamodb:PutItem",
+                        "dynamodb:UpdateItem",
+                        "dynamodb:DeleteItem",
+                        "dynamodb:ConditionCheckItem",
+                    ],
+                    resources=[table_arn()],
+                    conditions=leading_keys(*row_keys, f"OUTBOX#{tenant}"),
+                ),
+                # A refund reads the registration's payments through GSI2. An
+                # index query is authorized on the index ARN and its own key.
+                iam.PolicyStatement(
+                    sid="LiveCheckTestCampRegistrationIndex",
+                    actions=["dynamodb:Query"],
+                    resources=[table_arn(f"{table_name}/index/GSI2")],
+                    conditions=leading_keys(f"REG#{tenant}#*"),
+                ),
+                iam.PolicyStatement(
+                    sid="LiveCheckTableKey",
+                    actions=["kms:Decrypt", "kms:GenerateDataKey"],
+                    resources=[
+                        self.format_arn(
+                            service="kms",
+                            resource="key",
+                            resource_name="*",
+                            arn_format=ArnFormat.SLASH_RESOURCE_NAME,
+                        )
+                    ],
+                    conditions={
+                        "StringEquals": {
+                            "kms:ViaService": "dynamodb.us-east-1.amazonaws.com",
+                            "kms:EncryptionContext:aws:dynamodb:tableName": table_name,
+                            "kms:EncryptionContext:aws:dynamodb:subscriberId": (
+                                self.account
+                            ),
+                        },
+                        "ForAnyValue:StringEquals": {
+                            "kms:ResourceAliases": "alias/campps-platform-nonprod-pii",
+                        },
+                    },
+                ),
+                # ``uv sync`` pulls the pinned campps-contracts.
+                *self._codeartifact_consume_statements(projection="locked_index"),
             ],
         )
         role.add_managed_policy(policy)

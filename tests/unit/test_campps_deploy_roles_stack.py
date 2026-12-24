@@ -18,6 +18,8 @@ from infiquetra_aws_infra.campps_deploy_roles_stack import (
     COPPA_CONSENT_CI_READONLY_POLICY_NAME,
     COPPA_CONSENT_CI_READONLY_ROLE_NAME,
     COPPA_CONSENT_CI_READONLY_SUBJECTS,
+    PAYMENTS_LIVE_CHECK_ROLE_NAME,
+    PAYMENTS_LIVE_CHECK_ROLE_POLICY_NAME,
     PLATFORM_E2E_CANARY_HEALTH_FUNCTION_NAME,
     PLATFORM_E2E_CANARY_STACK_NAME,
     WEB_APP_LIVE_TEST_POLICY_NAME,
@@ -3186,3 +3188,105 @@ def test_live_check_policy_does_not_grant_access_outside_nonprod_proof_services(
     repo = ServiceRepository(name=service, repository=f"infiquetra/campps-{service}")
     template = synth_template_for_repositories(repo, target_environment=environment)
     assert "LiveCheck" not in json.dumps(template.to_json())
+
+
+# --- campps-payments platform-fee live-check role (campps-payments#308) ------
+
+PAYMENTS_REPO = ServiceRepository(
+    name="payments", repository="infiquetra/campps-payments"
+)
+
+
+def test_payments_live_check_role_trusts_only_the_live_tests_environment() -> None:
+    template = synth_template_for_repositories(PAYMENTS_REPO)
+    policy_id, _ = find_managed_policy_with_logical_id(
+        template, PAYMENTS_LIVE_CHECK_ROLE_POLICY_NAME
+    )
+    role_id, role = _find_role_with_logical_id(template, PAYMENTS_LIVE_CHECK_ROLE_NAME)
+    assert role["Properties"]["MaxSessionDuration"] == 3600
+    assert role["Properties"]["ManagedPolicyArns"] == [{"Ref": policy_id}]
+    assert "Policies" not in role["Properties"]
+    assert get_assume_role_statement(role)["Condition"] == {
+        "StringEquals": {
+            "token.actions.githubusercontent.com:aud": "sts.amazonaws.com",
+            "token.actions.githubusercontent.com:sub": (
+                "repo:infiquetra/campps-payments:environment:nonprod-live-tests"
+            ),
+        }
+    }
+    deploy_role = find_deploy_role(template, PAYMENTS_REPO.role_name("nonprod"))
+    assert {"Ref": policy_id} not in deploy_role["Properties"]["ManagedPolicyArns"]
+    output = template.to_json()["Outputs"]["CamppsPaymentsLiveCheckRoleArn"]
+    assert output["Value"] == {"Fn::GetAtt": [role_id, "Arn"]}
+
+
+def test_payments_live_check_role_grants_only_the_test_camp() -> None:
+    template = synth_template_for_repositories(PAYMENTS_REPO)
+    policy = find_managed_policy(template, PAYMENTS_LIVE_CHECK_ROLE_POLICY_NAME)
+    statements = {
+        s["Sid"]: s for s in policy["Properties"]["PolicyDocument"]["Statement"]
+    }
+    assert {
+        sid: set(normalize_actions(s["Action"])) for sid, s in statements.items()
+    } == {
+        "LiveCheckStripeTestSecretRead": {"secretsmanager:GetSecretValue"},
+        "LiveCheckTestCampRead": {"dynamodb:GetItem", "dynamodb:Query"},
+        "LiveCheckTestCampWrite": {
+            "dynamodb:PutItem",
+            "dynamodb:UpdateItem",
+            "dynamodb:DeleteItem",
+            "dynamodb:ConditionCheckItem",
+        },
+        "LiveCheckTestCampRegistrationIndex": {"dynamodb:Query"},
+        "LiveCheckTableKey": {"kms:Decrypt", "kms:GenerateDataKey"},
+        "PrerequisiteCodeArtifactAuth": {"codeartifact:GetAuthorizationToken"},
+        "PrerequisiteCodeArtifactRead": {"codeartifact:ReadFromRepository"},
+        "PrerequisiteCodeArtifactBearerToken": {"sts:GetServiceBearerToken"},
+    }
+    assert statements["LiveCheckStripeTestSecretRead"]["Resource"] == [
+        _secretsmanager_arn(f"campps/payments/nonprod/stripe/{name}-??????")
+        for name in ("restricted-key", "connect-webhook-signing-secret")
+    ]
+    table = ":dynamodb:us-east-1:477152411873:table/campps-payments-nonprod"
+    rows = [
+        "TENANT#test-tenant-connect",
+        "IDEM#test-tenant-connect#*",
+        "PROCREF#stripe#*",
+        "STRIPE_EVENT#evt_fee_*",
+    ]
+    for sid, arn, keys in (
+        ("LiveCheckTestCampRead", table, [*rows, "CONNECTACCT#acct_*"]),
+        ("LiveCheckTestCampWrite", table, [*rows, "OUTBOX#test-tenant-connect"]),
+        (
+            "LiveCheckTestCampRegistrationIndex",
+            f"{table}/index/GSI2",
+            "REG#test-tenant-connect#*",
+        ),
+    ):
+        assert statements[sid]["Resource"] == _partition_arn(arn), sid
+        condition = statements[sid]["Condition"]
+        actual = condition["ForAllValues:StringLike"]["dynamodb:LeadingKeys"]
+        assert ([actual] if isinstance(actual, str) else actual) == (
+            [keys] if isinstance(keys, str) else keys
+        ), sid
+        assert condition["Null"] == {"dynamodb:LeadingKeys": "false"}, sid
+    assert statements["LiveCheckTableKey"]["Condition"] == {
+        "StringEquals": {
+            "kms:ViaService": "dynamodb.us-east-1.amazonaws.com",
+            "kms:EncryptionContext:aws:dynamodb:tableName": "campps-payments-nonprod",
+            "kms:EncryptionContext:aws:dynamodb:subscriberId": "477152411873",
+        },
+        "ForAnyValue:StringEquals": {
+            "kms:ResourceAliases": "alias/campps-platform-nonprod-pii"
+        },
+    }
+
+
+@pytest.mark.parametrize("environment", ["staging", "production"])
+def test_payments_live_check_role_is_nonprod_only(
+    environment: DeployEnvironment,
+) -> None:
+    template = synth_template_for_repositories(
+        PAYMENTS_REPO, target_environment=environment
+    )
+    assert "gha-live-check" not in json.dumps(template.to_json())
