@@ -1,5 +1,6 @@
 """Unit tests for the Infiquetra Identity Center stack."""
 
+import re
 from fnmatch import fnmatchcase
 
 from aws_cdk import App, Environment
@@ -571,3 +572,69 @@ def test_campps_qa_lambda_invoke_exception_is_limited_to_qa_mail_reader() -> Non
         for s in statements
         if s["Effect"] == "Deny"
     )
+
+
+FEDERATION_OUTPUTS = {
+    "WorkOsSamlIdpIssuerUrl": "WorkOsSamlIssuer",
+    "WorkOsSamlIdpSignInUrl": "WorkOsSamlSignInUrl",
+    "IdentityCenterScimEndpointUrl": "WorkOsScimTargetEndpoint",
+}
+
+
+def test_every_parameter_defaults_to_empty_for_the_unattended_deploy() -> None:
+    parameters = synth_template().to_json()["Parameters"]
+
+    for name, parameter in parameters.items():
+        if name != "BootstrapVersion":
+            assert parameter.get("Default") == "", name
+
+
+def test_workos_federation_readiness_is_optional_public_metadata() -> None:
+    template_json = synth_template().to_json()
+    outputs = template_json["Outputs"]
+
+    for parameter, output in FEDERATION_OUTPUTS.items():
+        assert template_json["Parameters"][parameter]["Default"] == ""
+        condition = f"{parameter}Provided"
+        assert template_json["Conditions"][condition] == {
+            "Fn::Not": [{"Fn::Equals": [{"Ref": parameter}, ""]}]
+        }
+        assert outputs[output]["Value"] == {"Ref": parameter}
+        assert outputs[output]["Condition"] == condition
+
+    assert outputs["IdentityCenterInstanceArn"]["Value"] == (
+        "arn:aws:sso:::instance/ssoins-7223f05fc9da6e24"
+    )
+    prerequisite = outputs["WorkOsFederationPrerequisite"]["Value"]
+    for required in ("SAML 2.0", "SCIM", "before", "OAuth/OIDC, not SAML"):
+        assert required in prerequisite
+
+    # Readiness metadata only: it is never consumed by a resource.
+    resources = str(template_json["Resources"])
+    for parameter in FEDERATION_OUTPUTS:
+        assert parameter not in resources
+
+
+def test_workos_federation_parameters_refuse_secret_material() -> None:
+    parameters = synth_template().to_json()["Parameters"]
+    token = "x" * 32
+    pem = f"-----BEGIN CERTIFICATE-----\n{token}\n-----END CERTIFICATE-----"
+
+    for name in FEDERATION_OUTPUTS:
+        pattern = parameters[name]["AllowedPattern"]
+        for accepted in (
+            "",
+            "https://idp.example.com/saml/abc_123",
+            "https://scim.us-east-1.amazonaws.com/AbC-123/scim/v2/",
+        ):
+            assert re.fullmatch(pattern, accepted), (name, accepted)
+        for rejected in (
+            token,
+            f"Bearer {token}",
+            pem,
+            "http://idp.example.com/saml",
+            f"https://user:{token}@idp.example.com/saml",
+            f"https://idp.example.com/saml?access_token={token}",
+            f"https://idp.example.com/saml#{token}",
+        ):
+            assert not re.fullmatch(pattern, rejected), (name, rejected)

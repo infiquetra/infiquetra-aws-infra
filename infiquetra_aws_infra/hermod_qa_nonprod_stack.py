@@ -95,6 +95,8 @@ IDENTITY_CHANGE_ACTIONS = [
     "organizations:*",
     "account:*",
     "rolesanywhere:*",
+    "cloudtrail:DeleteTrail",
+    "cloudtrail:StopLogging",
     "sts:AssumeRole",
     "sts:AssumeRoleWithSAML",
     "sts:AssumeRoleWithWebIdentity",
