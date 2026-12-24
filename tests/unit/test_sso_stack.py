@@ -98,6 +98,9 @@ def test_nonprod_deployment_and_test_roles_trust_only_their_github_subjects() ->
         "campps-web-app-nonprod-gha-live-test-role": (
             "repo:infiquetra/campps-web-app:environment:nonprod-live-tests"
         ),
+        "campps-payments-nonprod-gha-live-check": (
+            "repo:infiquetra/campps-payments:environment:nonprod-live-tests"
+        ),
     }
     subjects = {
         f"campps-{service.name}-nonprod-gha-deploy-role": (
