@@ -2017,6 +2017,27 @@ def test_campps_operators_read_and_change_workload_data(campps: Synthesized) -> 
     assert not read.allows("kms:Encrypt", key, **via_table)
 
 
+@pytest.mark.parametrize(
+    "bucket",
+    [
+        "campps-nonprod-management-managementevidence1",
+        "campps-identity-access-nonp-invokeevidence1",
+        "campps-coppa-consent-nonp-exportretrievalauditbuck-1",
+    ],
+)
+def test_campps_operators_cannot_change_audit_evidence(
+    campps: Synthesized, bucket: str
+) -> None:
+    deploy = campps.principal(DEPLOY_ROLE)
+    log = f"arn:aws:s3:::{bucket}/AWSLogs/1.json.gz"
+    assert deploy.allows("s3:GetObject", log)
+    for action in ("s3:PutObject", "s3:DeleteObject"):
+        assert not deploy.allows(action, log), action
+    assert not deploy.allows(
+        "logs:PutLogEvents", _arn(campps, "logs", "log-group:campps-audit")
+    )
+
+
 def test_campps_operators_cannot_change_guardrail_data(campps: Synthesized) -> None:
     deploy = campps.principal(DEPLOY_ROLE)
     mail = _arn(campps, "lambda", f"function:{QA_MAIL_READER_FUNCTION_NAME}")
