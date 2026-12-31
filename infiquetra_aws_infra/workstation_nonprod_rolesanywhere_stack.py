@@ -19,6 +19,11 @@ workload roles only under the account's workload path and only with
 NonprodDeployPermissionsBoundary attached. The same policy is its own boundary,
 so nothing a deployment creates can exceed it.
 
+In campps-nonprod (``operator_access``) the read role also holds AWS
+ReadOnlyAccess, so it reads application data, and the deploy role can read and
+change data on CAMPPS-named resources. The identity, audit, IAM, deployment and
+guardrail denies still apply. Caliber has neither.
+
 Workloads deploy with ``cdk deploy --method=direct`` and this synthesizer::
 
     DefaultStackSynthesizer(
@@ -225,6 +230,45 @@ READ_ROLE_DENIED_WRITES = [
 ]
 
 
+# Data-plane actions on workload resources. Workload roles are bounded to these,
+# and an operator account grants the same set to the deploy role.
+WORKLOAD_DATA_ACTIONS = [
+    "dynamodb:BatchGetItem",
+    "dynamodb:BatchWriteItem",
+    "dynamodb:ConditionCheckItem",
+    "dynamodb:DeleteItem",
+    "dynamodb:DescribeStream",
+    "dynamodb:DescribeTable",
+    "dynamodb:GetItem",
+    "dynamodb:GetRecords",
+    "dynamodb:GetShardIterator",
+    "dynamodb:PutItem",
+    "dynamodb:Query",
+    "dynamodb:Scan",
+    "dynamodb:UpdateItem",
+    "events:PutEvents",
+    "lambda:InvokeFunction",
+    "logs:CreateLogStream",
+    "logs:PutLogEvents",
+    "s3:AbortMultipartUpload",
+    "s3:DeleteObject",
+    "s3:GetObject",
+    "s3:ListBucket",
+    "s3:PutObject",
+    "secretsmanager:DescribeSecret",
+    "secretsmanager:GetSecretValue",
+    "sns:Publish",
+    "sqs:ChangeMessageVisibility",
+    "sqs:DeleteMessage",
+    "sqs:GetQueueAttributes",
+    "sqs:GetQueueUrl",
+    "sqs:ReceiveMessage",
+    "sqs:SendMessage",
+    "ssm:GetParameter*",
+    "states:StartExecution",
+]
+
+
 @dataclass(frozen=True)
 class NonprodTarget:
     """What differs between the two nonprod accounts."""
@@ -242,6 +286,9 @@ class NonprodTarget:
     protected_log_groups: tuple[str, ...] = ()
     protected_buckets: tuple[str, ...] = ()
     qa_verifier: bool = False
+    # Workstations may read the whole account, and the deploy role may also
+    # read and change workload data.
+    operator_access: bool = False
 
     def __post_init__(self) -> None:
         repository = self.codeartifact_repository
@@ -276,6 +323,7 @@ CAMPPS_NONPROD = NonprodTarget(
     protected_topics=(QA_MAIL_EVENTS_NAME,),
     protected_log_groups=(f"/aws/lambda/{QA_MAIL_READER_FUNCTION_NAME}",),
     protected_buckets=(QA_MAIL_BUCKET_NAME,),
+    operator_access=True,
 )
 CALIBER_NONPROD = NonprodTarget(
     name="caliber-nonprod",
@@ -443,6 +491,74 @@ class WorkstationNonprodRolesAnywhereStack(Stack):
         prefixes = {prefix.lower() for prefix in self.target.resource_prefixes}
         return [f"arn:{self.partition}:s3:::{prefix}" for prefix in sorted(prefixes)]
 
+    def _workload_data_arns(self) -> list[str]:
+        """Where WORKLOAD_DATA_ACTIONS apply."""
+
+        return [
+            *self._named("dynamodb", "table/"),
+            *self._named("events", "event-bus/"),
+            *self._named("lambda", "function:"),
+            *self._named("logs", "log-group:/aws/lambda/"),
+            *self._named("logs", "log-group:"),
+            *self._named("secretsmanager", "secret:"),
+            *self._named("sns"),
+            *self._named("sqs"),
+            *self._named("ssm", "parameter/"),
+            *self._named("states", "stateMachine:"),
+            *self._bucket_arns(),
+        ]
+
+    def _use_keys_through(
+        self, sid: str, actions: list[str], services: tuple[str, ...]
+    ) -> iam.PolicyStatement:
+        """Customer-managed keys, only as part of a call to one of ``services``."""
+
+        return iam.PolicyStatement(
+            sid=sid,
+            actions=actions,
+            resources=[self._arn("kms", "key/*")],
+            conditions={
+                "StringEquals": {
+                    "kms:ViaService": [
+                        f"{service}.{self.region}.amazonaws.com" for service in services
+                    ]
+                }
+            },
+        )
+
+    def _operate_data_statements(self) -> list[iam.PolicyStatement]:
+        """Read and change workload data by hand, never the guardrail resources."""
+
+        table = self._arn("dynamodb", f"table/{LEASE_TABLE_NAME}")
+        lease = [table, f"{table}/*"]
+        guardrails = [
+            arn for arn in self._guardrail_resource_arns() if arn not in lease
+        ]
+        return [
+            iam.PolicyStatement(
+                sid="OperateWorkloadData",
+                actions=WORKLOAD_DATA_ACTIONS,
+                resources=self._workload_data_arns(),
+            ),
+            self._use_keys_through(
+                "UseKeysForWorkloadData",
+                ["kms:Decrypt", "kms:Encrypt", "kms:GenerateDataKey*"],
+                ("dynamodb", "s3", "secretsmanager", "sqs"),
+            ),
+            _deny("DenyGuardrailData", ["*"], resources=guardrails),
+            # The lease table carries the guardrail tag, and leases must work.
+            _deny(
+                "DenyTaggedGuardrailData",
+                sorted({f"{a.split(':')[0]}:*" for a in WORKLOAD_DATA_ACTIONS}),
+                not_resources=lease,
+                conditions={
+                    "StringEqualsIgnoreCase": {
+                        f"aws:ResourceTag/{GUARDRAIL_TAG_KEY}": "true"
+                    }
+                },
+            ),
+        ]
+
     # Shared deny statements -------------------------------------------------
 
     def _guardrail_resource_arns(self) -> list[str]:
@@ -532,7 +648,6 @@ class WorkstationNonprodRolesAnywhereStack(Stack):
         actions on this account's workload resources.
         """
 
-        buckets = self._bucket_arns()
         return iam.ManagedPolicy(
             self,
             "NonprodDeployPermissionsBoundary",
@@ -564,54 +679,8 @@ class WorkstationNonprodRolesAnywhereStack(Stack):
                 ),
                 iam.PolicyStatement(
                     sid="WorkloadRuntime",
-                    actions=[
-                        "dynamodb:BatchGetItem",
-                        "dynamodb:BatchWriteItem",
-                        "dynamodb:ConditionCheckItem",
-                        "dynamodb:DeleteItem",
-                        "dynamodb:DescribeStream",
-                        "dynamodb:DescribeTable",
-                        "dynamodb:GetItem",
-                        "dynamodb:GetRecords",
-                        "dynamodb:GetShardIterator",
-                        "dynamodb:PutItem",
-                        "dynamodb:Query",
-                        "dynamodb:Scan",
-                        "dynamodb:UpdateItem",
-                        "events:PutEvents",
-                        "lambda:InvokeFunction",
-                        "logs:CreateLogStream",
-                        "logs:PutLogEvents",
-                        "s3:AbortMultipartUpload",
-                        "s3:DeleteObject",
-                        "s3:GetObject",
-                        "s3:ListBucket",
-                        "s3:PutObject",
-                        "secretsmanager:DescribeSecret",
-                        "secretsmanager:GetSecretValue",
-                        "sns:Publish",
-                        "sqs:ChangeMessageVisibility",
-                        "sqs:DeleteMessage",
-                        "sqs:GetQueueAttributes",
-                        "sqs:GetQueueUrl",
-                        "sqs:ReceiveMessage",
-                        "sqs:SendMessage",
-                        "ssm:GetParameter*",
-                        "states:StartExecution",
-                    ],
-                    resources=[
-                        *self._named("dynamodb", "table/"),
-                        *self._named("events", "event-bus/"),
-                        *self._named("lambda", "function:"),
-                        *self._named("logs", "log-group:/aws/lambda/"),
-                        *self._named("logs", "log-group:"),
-                        *self._named("secretsmanager", "secret:"),
-                        *self._named("sns"),
-                        *self._named("sqs"),
-                        *self._named("ssm", "parameter/"),
-                        *self._named("states", "stateMachine:"),
-                        *buckets,
-                    ],
+                    actions=WORKLOAD_DATA_ACTIONS,
+                    resources=self._workload_data_arns(),
                 ),
                 iam.PolicyStatement(
                     sid="WorkloadKeys",
@@ -1046,6 +1115,18 @@ class WorkstationNonprodRolesAnywhereStack(Stack):
             _deny("DenyDeploymentsAndPublishing", READ_ROLE_DENIED_WRITES),
         ):
             role.add_to_policy(statement)
+        if self.target.operator_access:
+            # The explicit denies above still apply to everything it grants.
+            role.add_managed_policy(
+                iam.ManagedPolicy.from_aws_managed_policy_name("ReadOnlyAccess")
+            )
+            role.add_to_policy(
+                self._use_keys_through(
+                    "DecryptWhileReading",
+                    ["kms:Decrypt"],
+                    ("dynamodb", "s3", "sqs"),
+                )
+            )
         return role
 
     def _create_deploy_role(self, cns: Sequence[str]) -> iam.Role:
@@ -1171,6 +1252,9 @@ class WorkstationNonprodRolesAnywhereStack(Stack):
             *self._deny_codeartifact(),
         ):
             role.add_to_policy(statement)
+        if self.target.operator_access:
+            for statement in self._operate_data_statements():
+                role.add_to_policy(statement)
         return role
 
     def _create_qa_verifier_role(self) -> iam.Role:

@@ -41,6 +41,7 @@ from infiquetra_aws_infra.workstation_nonprod_rolesanywhere_stack import (
     FORBIDDEN_ACCOUNT_IDS,
     GUARDRAIL_TAG_KEY,
     LEASE_TABLE_NAME,
+    QA_MAIL_READER_FUNCTION_NAME,
     NonprodTarget,
     WorkstationNonprodRolesAnywhereStack,
 )
@@ -247,6 +248,29 @@ class Principal:
         return self.decision(action, resource, **context) == "allow"
 
 
+READ_ONLY_ARN = "arn:aws:iam::aws:policy/ReadOnlyAccess"
+# The part of AWS ReadOnlyAccess these tests ask about. It grants no secret values.
+READ_ONLY_MODEL = {
+    "Effect": "Allow",
+    "Action": [
+        "cloudwatch:Get*",
+        "dynamodb:BatchGetItem",
+        "dynamodb:Describe*",
+        "dynamodb:Get*",
+        "dynamodb:List*",
+        "dynamodb:Query",
+        "dynamodb:Scan",
+        "iam:Get*",
+        "lambda:Get*",
+        "logs:FilterLogEvents",
+        "s3:Get*",
+        "s3:List*",
+        "ssm:Get*",
+    ],
+    "Resource": "*",
+}
+
+
 class Synthesized:
     """One template with its references resolved to the values AWS would give."""
 
@@ -278,6 +302,8 @@ class Synthesized:
         return {key: self.resolve(item) for key, item in value.items()}
 
     def _reference(self, name: str) -> str:
+        if name == "AWS::Partition":
+            return "aws"
         resource = self.resources[name]
         properties = resource["Properties"]
         if resource["Type"] == "AWS::IAM::ManagedPolicy":
@@ -335,18 +361,27 @@ class Synthesized:
             for key, properties in self.of_type("AWS::IAM::ManagedPolicy").items()
         }
 
+    def managed_statements(self, role: dict[str, Any]) -> list[dict[str, Any]]:
+        """AWS managed policies on a role; only ReadOnlyAccess is modelled."""
+
+        arns = role.get("ManagedPolicyArns", [])
+        assert arns in ([], [READ_ONLY_ARN]), "unevaluated managed policy"
+        return [READ_ONLY_MODEL] if arns else []
+
     def principal(self, role_name: str) -> Principal:
         role = self.role(role_name)
-        assert not role.get("ManagedPolicyArns"), "unevaluated managed policy"
         assert not role.get("Policies"), "unevaluated inline policy"
         boundary = role.get("PermissionsBoundary")
         return Principal(
             arn=f"arn:aws:iam::{self.account}:role{role['Path']}{role_name}",
             account=self.account,
             identity=[
-                statement
-                for document in self.policy_documents(role_name)
-                for statement in document["Statement"]
+                *self.managed_statements(role),
+                *(
+                    statement
+                    for document in self.policy_documents(role_name)
+                    for statement in document["Statement"]
+                ),
             ],
             boundary=(
                 self.managed_policies()[boundary]["Statement"] if boundary else None
@@ -1428,17 +1463,24 @@ def _check_read_role(stack: Synthesized, repository: str | None) -> None:
             == "explicit deny"
         ), action
     for action in (
-        "s3:GetObject",
         "s3:PutObject",
-        "dynamodb:GetItem",
         "dynamodb:PutItem",
         "secretsmanager:GetSecretValue",
-        "ssm:GetParameter",
         "lambda:UpdateFunctionCode",
+        "lambda:InvokeFunction",
         "logs:DeleteLogGroup",
         "logs:PutLogEvents",
     ):
         assert not read.allows(action), action
+    # Only campps-nonprod workstations read application data.
+    for action in (
+        "s3:GetObject",
+        "dynamodb:GetItem",
+        "dynamodb:Scan",
+        "ssm:GetParameter",
+    ):
+        assert read.allows(action) == (stack.account == CAMPPS), action
+    assert not read.allows("iam:GetRole")
     assert path
 
 
@@ -1656,9 +1698,12 @@ def _check_direct_workload(stack: Synthesized, directory: Path) -> None:
         "s3:PutObject", f"{bucket}/{keys['json']}", aws__ResourceAccount=PRODUCTION
     )
     assert not deploy.allows("s3:DeleteObject", f"{bucket}/{keys['json']}")
-    assert not deploy.allows(
-        "ssm:GetParameter", _arn(stack, "ssm", "parameter/campps/secret")
-    )
+    # campps-nonprod operators may read workload parameters; Caliber may not.
+    for name, account in (("campps", CAMPPS), ("caliber", CALIBER)):
+        parameter = _arn(stack, "ssm", f"parameter/{name}/secret")
+        assert deploy.allows("ssm:GetParameter", parameter) == (
+            stack.account == account == CAMPPS
+        ), name
 
     # CloudFormation then creates the template's role with the execution role.
     (role,) = [
@@ -1940,6 +1985,57 @@ def test_deploy_role_uses_only_lease_rows_for_its_own_stacks(
         "AttributeName": "expires_at_epoch",
         "Enabled": True,
     }
+
+
+def _data_requests(stack: Synthesized, name: str) -> list[tuple[str, str]]:
+    return [
+        ("dynamodb:Scan", _arn(stack, "dynamodb", f"table/{name}")),
+        ("dynamodb:PutItem", _arn(stack, "dynamodb", f"table/{name}")),
+        ("dynamodb:DeleteItem", _arn(stack, "dynamodb", f"table/{name}")),
+        ("lambda:InvokeFunction", _arn(stack, "lambda", f"function:{name}")),
+        ("sqs:SendMessage", _arn(stack, "sqs", name)),
+    ]
+
+
+def test_campps_operators_read_and_change_workload_data(campps: Synthesized) -> None:
+    read = campps.principal(READ_ROLE)
+    deploy = campps.principal(DEPLOY_ROLE)
+    table = _arn(campps, "dynamodb", "table/campps-identity-access-nonprod")
+    assert read.allows("dynamodb:Scan", table)
+    assert not read.allows("dynamodb:PutItem", table)
+    for action, resource in _data_requests(campps, "campps-sample-nonprod"):
+        assert deploy.allows(action, resource), action
+    for action, resource in _data_requests(campps, "other-team-nonprod"):
+        assert not deploy.allows(action, resource), action
+
+    # Customer-managed keys work only as part of a data service call.
+    key = _arn(campps, "kms", "key/abc")
+    via_table = {"kms__ViaService": f"dynamodb.{REGION}.amazonaws.com"}
+    for principal in (read, deploy):
+        assert principal.allows("kms:Decrypt", key, **via_table)
+        assert not principal.allows("kms:Decrypt", key)
+    assert not read.allows("kms:Encrypt", key, **via_table)
+
+
+def test_campps_operators_cannot_change_guardrail_data(campps: Synthesized) -> None:
+    deploy = campps.principal(DEPLOY_ROLE)
+    mail = _arn(campps, "lambda", f"function:{QA_MAIL_READER_FUNCTION_NAME}")
+    assert deploy.decision("lambda:InvokeFunction", mail) == "explicit deny"
+    table = _arn(campps, "dynamodb", "table/campps-sample-nonprod")
+    tagged = {f"aws__ResourceTag/{GUARDRAIL_TAG_KEY}": "true"}
+    assert deploy.decision("dynamodb:PutItem", table, **tagged) == "explicit deny"
+    assert not deploy.allows(
+        "dynamodb:Scan", _arn(campps, "dynamodb", f"table/{LEASE_TABLE_NAME}")
+    )
+
+
+def test_caliber_operators_read_and_change_no_workload_data(
+    caliber: Synthesized,
+) -> None:
+    for role_name in (READ_ROLE, DEPLOY_ROLE):
+        principal = caliber.principal(role_name)
+        for action, resource in _data_requests(caliber, "caliber-sample-nonprod"):
+            assert not principal.allows(action, resource), (role_name, action)
 
 
 def test_policies_fit_iam_size_limits(either: Synthesized) -> None:

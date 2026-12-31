@@ -1,5 +1,30 @@
 # DECISIONS
 
+## 2026-12-31 — Let campps-nonprod certificate logins do the daily work of the SSO login
+
+**Decision.** `WorkstationDevReadRole` gets AWS `ReadOnlyAccess` and may decrypt
+through DynamoDB, S3 and SQS. `WorkstationNonprodDeployRole` may read and change
+data on CAMPPS-named resources, using the same action list that bounds workload
+roles, secret values included. The IAM, identity, audit, deployment and
+guardrail denies stay. Read and deploy stay separate. Caliber is unchanged.
+
+**Why.** Three read-only table scans needed an `aws sso login`, which these
+logins were built to remove. The operator asked for access like the
+`AdministratorAccess` SSO login, without signing in.
+
+**What this exposes.** Any process holding a read certificate can now read
+application data in campps-nonprod, including S3 objects (the QA mail bucket
+too) and SSM parameters. A deploy certificate can also change that data. It
+could already do so indirectly, by deploying a function.
+
+**Rejected alternatives.** *Attach `AdministratorAccess`.* It would let an
+unattended certificate create users and keys, rewrite any role, stop audit
+logging and change the guardrail stacks. That needs the operator's explicit
+choice. *Add only `dynamodb:Scan`.* The next different lookup would fail again.
+
+**Revisit when.** The account holds real customer data, or a routine task still
+needs the SSO login.
+
 ## 2026-12-24 — Give the payments platform-fee live check its own nonprod GitHub role
 
 **Decision.** Mint `campps-payments-nonprod-gha-live-check` from
