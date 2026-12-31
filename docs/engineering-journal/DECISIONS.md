@@ -4,8 +4,9 @@
 
 **Decision.** `WorkstationDevReadRole` gets AWS `ReadOnlyAccess` and may decrypt
 through DynamoDB, S3 and SQS. `WorkstationNonprodDeployRole` may read and change
-data on CAMPPS-named resources, using the same action list that bounds workload
-roles, secret values included. The IAM, identity, audit, deployment and
+data on CAMPPS-named resources, secret values included. It may not write or
+delete S3 objects or write log events: CloudTrail evidence sits in campps-named
+buckets. The IAM, identity, audit, deployment and
 guardrail denies stay. Read and deploy stay separate. Caliber is unchanged.
 
 **Why.** Three read-only table scans needed an `aws sso login`, which these
@@ -21,6 +22,10 @@ could already do so indirectly, by deploying a function.
 unattended certificate create users and keys, rewrite any role, stop audit
 logging and change the guardrail stacks. That needs the operator's explicit
 choice. *Add only `dynamodb:Scan`.* The next different lookup would fail again.
+
+**Left open.** Deployment-created roles may still delete objects in the
+evidence buckets, and the audit stacks are not in `protected_stacks`. Both
+predate this decision.
 
 **Revisit when.** The account holds real customer data, or a routine task still
 needs the SSO login.

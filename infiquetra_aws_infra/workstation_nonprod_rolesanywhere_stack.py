@@ -231,7 +231,7 @@ READ_ROLE_DENIED_WRITES = [
 
 
 # Data-plane actions on workload resources. Workload roles are bounded to these,
-# and an operator account grants the same set to the deploy role.
+# and an operator account grants most of them to the deploy role.
 WORKLOAD_DATA_ACTIONS = [
     "dynamodb:BatchGetItem",
     "dynamodb:BatchWriteItem",
@@ -266,6 +266,20 @@ WORKLOAD_DATA_ACTIONS = [
     "sqs:SendMessage",
     "ssm:GetParameter*",
     "states:StartExecution",
+]
+# Held back from operators. CloudTrail evidence lives in campps-named buckets, so
+# writing or deleting objects there by hand would change the audit record.
+OPERATOR_WITHHELD_ACTIONS = {
+    "logs:CreateLogStream",
+    "logs:PutLogEvents",
+    "s3:AbortMultipartUpload",
+    "s3:DeleteObject",
+    "s3:PutObject",
+}
+OPERATOR_DATA_ACTIONS = [
+    action
+    for action in WORKLOAD_DATA_ACTIONS
+    if action not in OPERATOR_WITHHELD_ACTIONS
 ]
 
 
@@ -537,7 +551,7 @@ class WorkstationNonprodRolesAnywhereStack(Stack):
         return [
             iam.PolicyStatement(
                 sid="OperateWorkloadData",
-                actions=WORKLOAD_DATA_ACTIONS,
+                actions=OPERATOR_DATA_ACTIONS,
                 resources=self._workload_data_arns(),
             ),
             self._use_keys_through(
@@ -549,7 +563,7 @@ class WorkstationNonprodRolesAnywhereStack(Stack):
             # The lease table carries the guardrail tag, and leases must work.
             _deny(
                 "DenyTaggedGuardrailData",
-                sorted({f"{a.split(':')[0]}:*" for a in WORKLOAD_DATA_ACTIONS}),
+                sorted({f"{a.split(':')[0]}:*" for a in OPERATOR_DATA_ACTIONS}),
                 not_resources=lease,
                 conditions={
                     "StringEqualsIgnoreCase": {
